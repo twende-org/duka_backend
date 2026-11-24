@@ -123,6 +123,32 @@ class TapToAddTests(TestCase):
         self.assertEqual(product.category.name, 'Smartphones')
         self.assertEqual(product.category.shop_id, self.shop.id)
 
+    def test_the_catalog_specs_ride_onto_the_shelf(self):
+        specs = catalog('Spark 30', requires_imei=True, attributes={
+            'ram': '8 GB', 'storage': '256 GB', 'screen': '6.78', 'battery': '5000 mAh'})
+        product = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch,
+            [{'master_product': specs, 'selling_price': Decimal('250000'), 'quantity': 1}],
+        )[0]
+        self.assertEqual(product.attributes, {
+            'ram': '8 GB', 'storage': '256 GB', 'screen': '6.78', 'battery': '5000 mAh'})
+        # A copy, not an alias: editing one product's specs must not rewrite the
+        # shared catalogue row every other shop reads.
+        product.attributes['screen'] = '6.6'
+        self.assertEqual(specs.attributes['screen'], '6.78')
+
+    def test_a_second_tap_leaves_merchant_edited_specs_alone(self):
+        payload = {'master_product': self.phone, 'selling_price': Decimal('210000'), 'quantity': 1}
+        first = bulk_tap_to_add_products(self.shop, self.owner, self.branch, [payload])[0]
+        first.attributes = {'ram': '4 GB', 'storage': '128 GB', 'condition': 'Used - like new'}
+        first.save(update_fields=['attributes'])
+
+        second = bulk_tap_to_add_products(self.shop, self.owner, self.branch, [{
+            'master_product': self.phone, 'selling_price': Decimal('205000'),
+        }])[0]
+        # Specs belong to the merchant from the first add onward, like the name.
+        self.assertEqual(second.attributes['condition'], 'Used - like new')
+
     def test_stock_goes_through_the_movement_ledger(self):
         product = bulk_tap_to_add_products(
             self.shop, self.owner, self.branch,

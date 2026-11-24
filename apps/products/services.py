@@ -319,9 +319,9 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
 
     Each payload item names a :class:`MasterProduct` and this shop's own price
     and opening stock for it. The catalogue row supplies identity only —
-    name, brand, barcode, warranty, image, ``requires_imei`` — and
-    ``category_name`` resolves into (or creates) the shop's own per-shop
-    :class:`Category`, exactly as the intake apply step does.
+    name, brand, barcode, warranty, image, ``requires_imei`` and its spec
+    ``attributes`` — and ``category_name`` resolves into (or creates) the shop's
+    own per-shop :class:`Category`, exactly as the intake apply step does.
 
     Idempotent on ``(shop, master_product)``: a second tap on the same catalogue
     row refreshes the prices it was sent and stocks the existing product, rather
@@ -415,6 +415,8 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
                     warranty=master.default_warranty[:255],
                     image_url=master.image_url,
                     requires_imei=master.requires_imei,
+                    # Specs ride over so the shelf shows what the picker promised.
+                    attributes=dict(master.attributes or {}),
                     unit='pcs',
                     buying_price=item.get('buying_price') or Decimal('0'),
                     selling_price=item.get('selling_price') or Decimal('0'),

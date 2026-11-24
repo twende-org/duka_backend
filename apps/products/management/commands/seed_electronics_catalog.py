@@ -30,6 +30,12 @@ from apps.products.models import MasterProduct
 UNIT_TRACKED = True
 
 # brand, name, category_name, requires_imei, default_warranty, attributes
+#
+# Smartphone specs use one fixed vocabulary — ``storage``, ``ram``, ``screen``,
+# ``battery``, ``camera``, ``network`` — because a feed from any source has to
+# land on the same keys or the picker renders two phones as if they were
+# different kinds of thing. Fill the values only from a source you can name:
+# an invented "6.5" screen on a shelf label is a warranty dispute later.
 CATALOG = [
     # --- Smartphones ---
     ('Tecno', 'Spark 10C', 'Smartphones', UNIT_TRACKED, '12 months warranty',

@@ -19,7 +19,7 @@ from apps.products.selectors import search_master_products
 from apps.products.services import bulk_tap_to_add_products, register_serial_items
 from apps.products.tests.helpers import catalog, make_shop
 from apps.sales.models import Sale, SaleItem
-from apps.shops.models import Shop
+from apps.shops.models import Branch, Shop
 from apps.users.models import User
 
 
@@ -177,6 +177,33 @@ class TapToAddTests(TestCase):
         # Quantity was inferred from the scan, so shelf count and unit count match.
         self.assertEqual(Inventory.objects.get(product=product, branch=self.branch).quantity, 2)
 
+    def test_two_imeis_on_one_phone_create_one_stock_unit(self):
+        product = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch,
+            [{'master_product': self.phone,
+              'serial_items': [{
+                  'imei_number': '356938035643809',
+                  'additional_imei_numbers': ['356938035643810'],
+              }]}],
+        )[0]
+        unit = product.serial_items.get()
+        self.assertEqual(unit.imei_number, '356938035643809')
+        self.assertEqual(unit.additional_imei_numbers, ['356938035643810'])
+        self.assertEqual(
+            Inventory.objects.get(product=product, branch=self.branch).quantity, 1)
+
+    def test_a_serial_only_device_defines_the_stock_quantity(self):
+        product = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch,
+            [{'master_product': self.phone,
+              'serial_items': [{'serial_number': 'SN-WITHOUT-IMEI'}]}],
+        )[0]
+        unit = product.serial_items.get()
+        self.assertEqual(unit.imei_number, '')
+        self.assertEqual(unit.serial_number, 'SN-WITHOUT-IMEI')
+        self.assertEqual(
+            Inventory.objects.get(product=product, branch=self.branch).quantity, 1)
+
     def test_quantity_that_disagrees_with_the_scan_is_rejected(self):
         with self.assertRaises(ValidationError) as ctx:
             bulk_tap_to_add_products(
@@ -260,6 +287,30 @@ class SerialRegistrationTests(TestCase):
         movement = InventoryMovement.objects.get(reason='Serial/IMEI registration')
         self.assertEqual(movement.quantity_changed, 2)
         self.assertEqual(movement.movement_type, 'in')
+
+    def test_dual_sim_registration_raises_stock_once_and_keeps_both_imeis(self):
+        created = register_serial_items(
+            self.shop, self.product, self.branch, self.owner,
+            [{'imei_number': '353008123456789',
+              'additional_imei_numbers': ['353008123456788']}],
+        )
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].additional_imei_numbers, ['353008123456788'])
+        self.assertEqual(Inventory.objects.get(product=self.product, branch=self.branch).quantity, 2)
+
+    def test_a_secondary_imei_cannot_be_registered_twice(self):
+        register_serial_items(
+            self.shop, self.product, self.branch, self.owner,
+            [{'imei_number': '353008123456789',
+              'additional_imei_numbers': ['353008123456788']}],
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            register_serial_items(
+                self.shop, self.product, self.branch, self.owner,
+                [{'imei_number': '353008123456790',
+                  'additional_imei_numbers': ['353008123456788']}],
+            )
+        self.assertIn('Already in stock', str(ctx.exception))
 
     def test_adding_stock_can_be_declined(self):
         register_serial_items(
@@ -404,6 +455,39 @@ class CatalogApiTests(TestCase):
         bad = self.client.get(f'/api/v1/products/{product.id}/serials/', {'unitStatus': 'melted'})
         self.assertEqual(bad.status_code, 400)
         self.assertEqual(Inventory.objects.get(product=product, branch=self.branch).quantity, 2)
+
+    def test_serials_accept_two_imeis_for_one_device(self):
+        product = Product.objects.create(shop=self.shop, name='Dual SIM phone')
+        response = self.client.post(
+            f'/api/v1/products/{product.id}/serials/',
+            {'items': [{
+                'imeiNumber': '111111111111111',
+                'additionalImeiNumbers': ['222222222222222'],
+            }]}, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(len(response.data), 1)
+        self.assertEqual(response.data[0]['imeiNumbers'],
+                         ['111111111111111', '222222222222222'])
+        self.assertEqual(Inventory.objects.get(product=product, branch=self.branch).quantity, 1)
+
+    def test_serials_restock_the_selected_branch(self):
+        night = Branch.objects.create(shop=self.shop, name='Night Market')
+        product = Product.objects.create(shop=self.shop, name='Dual SIM phone')
+        response = self.client.post(
+            f'/api/v1/products/{product.id}/serials/',
+            {
+                'branchId': str(night.id),
+                'items': [{
+                    'imeiNumber': '111111111111111',
+                    'additionalImeiNumbers': ['222222222222222'],
+                }],
+            },
+            format='json',
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(str(response.data[0]['branchId']), str(night.id))
+        self.assertEqual(Inventory.objects.get(product=product, branch=night).quantity, 1)
+        self.assertFalse(Inventory.objects.filter(product=product, branch=self.branch).exists())
 
     def test_the_products_list_status_filter_still_filters_products(self):
         """``?status=`` belongs to the product resource; the unit filter does not."""

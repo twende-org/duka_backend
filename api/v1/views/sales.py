@@ -1,4 +1,8 @@
-from django.db.models import Q, Sum
+import json
+
+from django.db.models import Q, Sum, TextField
+from django.db import connection
+from django.db.models.functions import Cast
 from django.core.exceptions import ValidationError
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
@@ -41,6 +45,16 @@ class SalesViewSet(ShopScopedQuerysetMixin, LegacyLookupMixin, viewsets.ModelVie
             qs = filter_by_ref(qs, 'shop_id', shop_id, Shop)
         if branch_id:
             qs = filter_by_ref(qs, 'branch_id', branch_id, Branch)
+
+        imei = (first_param(params, 'imei', 'imeiNumber') or '').strip()
+        if imei:
+            if connection.vendor == 'postgresql':
+                qs = qs.filter(items__imei_numbers__contains=[imei])
+            else:
+                # SQLite cannot query JSON array membership; match the quoted element instead.
+                qs = qs.annotate(_imei_codes=Cast('items__imei_numbers', TextField())).filter(
+                    _imei_codes__contains=json.dumps(imei))
+            qs = qs.distinct()
 
         status_param = params.get('status')
         if status_param:

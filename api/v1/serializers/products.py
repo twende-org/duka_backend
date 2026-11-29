@@ -334,6 +334,34 @@ class MasterProductSerializer(serializers.ModelSerializer):
         )
 
 
+class SerialNumberInputSerializer(serializers.Serializer):
+    """One physical device: its primary IMEI, optional extra IMEIs, or a serial."""
+
+    imeiNumber = serializers.CharField(source='imei_number', required=False, allow_blank=True, max_length=100)
+    additionalImeiNumbers = serializers.ListField(
+        source='additional_imei_numbers', child=serializers.CharField(max_length=100),
+        required=False, allow_empty=True,
+    )
+    serialNumber = serializers.CharField(source='serial_number', required=False, allow_blank=True, max_length=100)
+    notes = serializers.CharField(required=False, allow_blank=True)
+
+    def validate(self, attrs):
+        imei = (attrs.get('imei_number') or '').strip()
+        serial = (attrs.get('serial_number') or '').strip()
+        if not imei and not serial:
+            raise serializers.ValidationError(
+                {'imeiNumber': 'Provide an IMEI number or a serial number.'})
+        extras = []
+        for value in attrs.get('additional_imei_numbers') or []:
+            code = str(value).strip()
+            if code and code != imei and code not in extras:
+                extras.append(code)
+        attrs['imei_number'] = imei
+        attrs['additional_imei_numbers'] = extras
+        attrs['serial_number'] = serial
+        return attrs
+
+
 class TapToAddItemSerializer(serializers.Serializer):
     """One catalogue line in a tap-to-add batch: what to add, at what price.
 
@@ -363,6 +391,23 @@ class TapToAddItemSerializer(serializers.Serializer):
         source='imei_numbers', child=serializers.CharField(max_length=100),
         required=False, allow_empty=True,
     )
+    serialItems = serializers.ListField(
+        source='serial_items', child=SerialNumberInputSerializer(),
+        required=False, allow_empty=False, max_length=500,
+    )
+    def validate(self, attrs):
+        items = attrs.get('serial_items')
+        numbers = attrs.get('imei_numbers')
+        if items and numbers:
+            raise serializers.ValidationError(
+                {'serialItems': 'Provide either "serialItems" or "imeiNumbers", not both.'})
+        if not items and numbers:
+            attrs['serial_items'] = [
+                {'imei_number': str(number).strip(), 'additional_imei_numbers': []}
+                for number in numbers if str(number).strip()
+            ]
+        attrs.pop('imei_numbers', None)
+        return attrs
 
 
 class TapToAddSerializer(serializers.Serializer):
@@ -388,6 +433,10 @@ class SerialItemSerializer(serializers.ModelSerializer):
     productId = LegacyPrimaryKeyRelatedField(source='product', read_only=True)
     branchId = LegacyPrimaryKeyRelatedField(source='branch', read_only=True)
     imeiNumber = serializers.CharField(source='imei_number', read_only=True)
+    additionalImeiNumbers = serializers.ListField(
+        source='additional_imei_numbers', child=serializers.CharField(), read_only=True
+    )
+    imeiNumbers = serializers.SerializerMethodField()
     serialNumber = serializers.CharField(source='serial_number', read_only=True)
     saleItemId = serializers.CharField(source='sale_item_id', read_only=True)
     createdAt = serializers.DateTimeField(source='created_at', read_only=True)
@@ -401,19 +450,13 @@ class SerialItemSerializer(serializers.ModelSerializer):
         # rule is enforced by the DB constraint and the service.
         validators = []
 
-
-class SerialNumberInputSerializer(serializers.Serializer):
-    """One scanned unit: an IMEI, a serial number, or both."""
-
-    imeiNumber = serializers.CharField(source='imei_number', required=False, allow_blank=True, max_length=100)
-    serialNumber = serializers.CharField(source='serial_number', required=False, allow_blank=True, max_length=100)
-    notes = serializers.CharField(required=False, allow_blank=True)
-
-    def validate(self, attrs):
-        if not (attrs.get('imei_number') or '').strip() and not (attrs.get('serial_number') or '').strip():
-            raise serializers.ValidationError(
-                {'imeiNumber': 'Provide an IMEI number or a serial number.'})
-        return attrs
+    def get_imeiNumbers(self, obj) -> list[str]:
+        numbers = []
+        for value in [obj.imei_number, *(obj.additional_imei_numbers or [])]:
+            code = str(value or '').strip()
+            if code and code not in numbers:
+                numbers.append(code)
+        return numbers
 
 
 class SerialBulkAddSerializer(serializers.Serializer):
@@ -443,6 +486,9 @@ class SerialBulkAddSerializer(serializers.Serializer):
         if not items and not numbers:
             raise serializers.ValidationError(
                 {'items': 'Provide "items" or a list of "imeiNumbers".'})
+        if items and numbers:
+            raise serializers.ValidationError(
+                {'items': 'Provide either "items" or "imeiNumbers", not both.'})
         if not items:
             attrs['items'] = [{'imei_number': str(n).strip()} for n in numbers if str(n).strip()]
         attrs.pop('imei_numbers', None)

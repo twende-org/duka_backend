@@ -295,6 +295,27 @@ def clean_imeis(raw):
     return seen
 
 
+def unit_imeis(unit):
+    """Every IMEI on one physical device, with the primary first."""
+    return clean_imeis([unit.imei_number, *(unit.additional_imei_numbers or [])])
+
+
+def _clean_serial_entry(entry):
+    imei = str(entry.get('imei_number') or '').strip()
+    serial = str(entry.get('serial_number') or '').strip()
+    extras = clean_imeis(entry.get('additional_imei_numbers'))
+    if not imei and extras:
+        imei, extras = extras[0], extras[1:]
+    if not imei and not serial:
+        raise ValidationError('Each unit needs an IMEI number or a serial number.')
+    return {
+        'imei_number': imei[:100],
+        'additional_imei_numbers': [code[:100] for code in extras if code != imei],
+        'serial_number': serial[:100],
+        'notes': str(entry.get('notes') or ''),
+    }
+
+
 def _reject_taken_imeis(shop, imeis):
     """Raise when any IMEI is already sitting on this shop's shelf.
 
@@ -303,11 +324,15 @@ def _reject_taken_imeis(shop, imeis):
     """
     if not imeis:
         return
-    taken = sorted(set(
-        InventorySerialItem.objects.filter(
-            shop=shop, status='in_stock', imei_number__in=imeis
-        ).values_list('imei_number', flat=True)
-    ))
+    wanted = set(imeis)
+    taken = sorted({
+        code
+        for unit in InventorySerialItem.objects.filter(shop=shop, status='in_stock').only(
+            'imei_number', 'additional_imei_numbers'
+        )
+        for code in unit_imeis(unit)
+        if code in wanted
+    })
     if taken:
         raise ValidationError(
             f"Already in stock in this shop: {', '.join(taken)}."
@@ -362,37 +387,51 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
         if not master.is_active:
             raise ValidationError(f'Item {index}: "{master.name}" is no longer available in the catalog.')
 
-        imeis = clean_imeis(item.get('imei_numbers'))
-        item['imei_numbers'] = imeis
+        if item.get('serial_items') is not None:
+            serial_items = [_clean_serial_entry(entry) for entry in item['serial_items']]
+        else:
+            serial_items = [
+                {'imei_number': imei[:100], 'additional_imei_numbers': [],
+                 'serial_number': '', 'notes': ''}
+                for imei in clean_imeis(item.get('imei_numbers'))
+            ]
+        item['serial_items'] = serial_items
+        imeis = [code for entry in serial_items for code in clean_imeis([
+            entry['imei_number'], *entry['additional_imei_numbers']
+        ])]
         quantity = int(item.get('quantity') or 0)
         if quantity < 0:
             raise ValidationError(f'Item {index}: quantity cannot be negative.')
-        if imeis and not quantity:
-            # A scanned unit is a unit of stock: with no count given, the scan
-            # is the count, so Inventory and the serial rows cannot drift apart.
-            quantity = len(imeis)
-        elif imeis and quantity != len(imeis):
+        if serial_items and not quantity:
+            quantity = len(serial_items)
+        elif serial_items and quantity != len(serial_items):
             raise ValidationError(
-                f'Item {index}: quantity {quantity} does not match the {len(imeis)} IMEI numbers sent. '
-                f'One scanned device is one unit of stock.'
+                f'Item {index}: quantity {quantity} does not match the {len(serial_items)} devices sent. '
+                f'One device is one unit of stock, even when it has two IMEIs.'
             )
         item['quantity'] = quantity
         all_imeis.extend(imeis)
         picked.append((index, master, item))
 
-    duplicates = {i for i in all_imeis if all_imeis.count(i) > 1}
+    seen_imeis = set()
+    duplicates = set()
+    for imei in all_imeis:
+        if imei in seen_imeis:
+            duplicates.add(imei)
+        seen_imeis.add(imei)
     if duplicates:
         raise ValidationError(
             f'The same IMEI cannot be added twice in one batch: {", ".join(sorted(duplicates))}.'
         )
-    _reject_taken_imeis(shop, all_imeis)
 
     # --- write ---
     products = []
     with transaction.atomic():
+        type(shop).objects.select_for_update().get(pk=shop.pk)
+        _reject_taken_imeis(shop, all_imeis)
         for _index, master, item in picked:
             quantity = item['quantity']
-            imeis = item['imei_numbers']
+            serial_items = item['serial_items']
             category = None
             if master.category_name.strip():
                 category, _ = Category.objects.get_or_create(
@@ -450,13 +489,16 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
                     product, branch, 'in', quantity, user=user,
                     reason=TAP_TO_ADD_REASON,
                 )
-            if imeis:
+            if serial_items:
                 InventorySerialItem.objects.bulk_create([
                     InventorySerialItem(
                         shop=shop, product=product, branch=branch,
-                        imei_number=imei[:100], status='in_stock',
+                        imei_number=entry['imei_number'],
+                        additional_imei_numbers=entry['additional_imei_numbers'],
+                        serial_number=entry['serial_number'], notes=entry['notes'],
+                        status='in_stock',
                     )
-                    for imei in imeis
+                    for entry in serial_items
                 ])
             products.append(product)
 
@@ -490,27 +532,23 @@ def register_serial_items(shop, product, branch, user, serial_list, add_to_stock
 
     entries = []
     seen = set()
-    for entry in serial_list:
-        imei = str(entry.get('imei_number') or '').strip()
-        serial = str(entry.get('serial_number') or '').strip()
-        if not imei and not serial:
-            raise ValidationError('Each unit needs an IMEI number or a serial number.')
-        if imei and imei in seen:
-            raise ValidationError(f'IMEI {imei} was sent more than once.')
-        seen.add(imei)
-        entries.append({
-            'imei_number': imei[:100],
-            'serial_number': serial[:100],
-            'notes': str(entry.get('notes') or ''),
-        })
-
-    _reject_taken_imeis(shop, [e['imei_number'] for e in entries if e['imei_number']])
+    for raw_entry in serial_list:
+        entry = _clean_serial_entry(raw_entry)
+        for imei in clean_imeis([entry['imei_number'], *entry['additional_imei_numbers']]):
+            if imei in seen:
+                raise ValidationError(f'IMEI {imei} was sent more than once.')
+            seen.add(imei)
+        entries.append(entry)
 
     with transaction.atomic():
+        type(shop).objects.select_for_update().get(pk=shop.pk)
+        _reject_taken_imeis(shop, sorted(seen))
         created = InventorySerialItem.objects.bulk_create([
             InventorySerialItem(
                 shop=shop, product=product, branch=branch,
-                imei_number=e['imei_number'], serial_number=e['serial_number'],
+                imei_number=e['imei_number'],
+                additional_imei_numbers=e['additional_imei_numbers'],
+                serial_number=e['serial_number'],
                 notes=e['notes'], status='in_stock',
             )
             for e in entries

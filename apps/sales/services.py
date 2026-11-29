@@ -16,7 +16,7 @@ from apps.products.models import Product, InventorySerialItem
 # pyrefly: ignore [missing-import]
 from apps.sales.models import Sale, SaleItem, DailySalesSummary, Shift
 # pyrefly: ignore [missing-import]
-from apps.products.services import adjust_inventory, clean_imeis
+from apps.products.services import adjust_inventory, clean_imeis, unit_imeis
 
 # The UI writes "Taslimu" while API callers use "cash"; Firebase only matched
 # the literal "cash" in some paths, so both spellings must count as cash here.
@@ -197,6 +197,11 @@ def _unit_label(unit) -> str:
     return unit.imei_number or unit.serial_number or str(unit.pk)
 
 
+def _unit_codes(unit) -> list[str]:
+    """Every code worth keeping on the receipt for one physical device."""
+    return unit_imeis(unit) or ([unit.serial_number] if unit.serial_number else [])
+
+
 def _lock_sale_units(*, shop, branch, product, quantity, identifiers, unit_ids):
     """Return the units a cart line sells, locked, or raise naming what is wrong.
 
@@ -225,21 +230,18 @@ def _lock_sale_units(*, shop, branch, product, quantity, identifiers, unit_ids):
     if not refs and not ids:
         return []
 
-    wanted = Q()
-    if refs:
-        wanted |= Q(imei_number__in=refs) | Q(serial_number__in=refs)
-    if ids:
-        wanted |= Q(id__in=ids)
-
-    units = list(
-        InventorySerialItem.objects.select_for_update()
-        .filter(shop=shop, product=product).filter(wanted)
-        .order_by('id')
-    )
+    ref_set = set(refs)
+    id_set = set(ids)
+    units = [
+        unit for unit in InventorySerialItem.objects.select_for_update()
+        .filter(shop=shop, product=product).order_by('id')
+        if str(unit.pk) in id_set or ref_set.intersection([
+            *unit_imeis(unit), unit.serial_number,
+        ])
+    ]
 
     known = {str(u.pk) for u in units}
-    known |= {u.imei_number for u in units if u.imei_number}
-    known |= {u.serial_number for u in units if u.serial_number}
+    known |= {code for u in units for code in [*unit_imeis(u), u.serial_number] if code}
     unknown = [ref for ref in refs + ids if ref not in known]
     if unknown:
         raise ValidationError(
@@ -291,6 +293,23 @@ def _plan_line_serials(shop, branch, line):
             f"IMEI number(s), or allow IMEI-free sales in this shop's store policies."
         )
     return units
+
+
+def _plan_sale_serials(shop, branch, processed_items):
+    """Plan every line while claiming each physical device across the whole cart."""
+    serial_plan = []
+    claimed_ids = set()
+    for p_item in processed_items:
+        units = _plan_line_serials(shop, branch, p_item)
+        for unit in units:
+            if unit.pk in claimed_ids:
+                raise ValidationError(
+                    f"{p_item['product'].name}: device {_unit_label(unit)} appears on more "
+                    f"than one line. One device can be sold only once."
+                )
+            claimed_ids.add(unit.pk)
+        serial_plan.append((p_item, units))
+    return serial_plan
 
 
 def _assign_units(sale_item, units, branch):
@@ -402,9 +421,7 @@ def process_pos_sale(
     # Devices are claimed before anything moves. Locking the unit rows here means
     # a second register scanning the same IMEI waits and then fails with a clear
     # error, rather than selling one phone twice.
-    serial_plan = [
-        (p_item, _plan_line_serials(shop, branch, p_item)) for p_item in processed_items
-    ]
+    serial_plan = _plan_sale_serials(shop, branch, processed_items)
 
     for p_item in processed_items:
         # adjust_inventory locks the row and raises ValidationError on insufficient stock.
@@ -454,7 +471,7 @@ def process_pos_sale(
                 profit=p_item['profit'],
                 # The codes as the rows carry them, so the receipt survives a
                 # later void (which releases the units but rewrites no snapshot).
-                imei_numbers=[_unit_label(unit) for unit in units],
+                imei_numbers=[code for unit in units for code in _unit_codes(unit)],
             )
         )
     SaleItem.objects.bulk_create(sale_item_objs)
@@ -533,9 +550,7 @@ def create_draft_sale(
     # shelf until ``confirm_draft_sale``, so a cart left open overnight never
     # holds stock hostage. Validating here anyway is what tells the cashier the
     # scan is wrong now instead of at checkout.
-    serial_plan = [
-        (p_item, _plan_line_serials(shop, branch, p_item)) for p_item in processed_items
-    ]
+    serial_plan = _plan_sale_serials(shop, branch, processed_items)
 
     SaleItem.objects.bulk_create([
         SaleItem(
@@ -546,7 +561,7 @@ def create_draft_sale(
             unit_price=p_item['unit_price'],
             total_price=p_item['total_price'],
             profit=p_item['profit'],
-            imei_numbers=[_unit_label(unit) for unit in units],
+            imei_numbers=[code for unit in units for code in _unit_codes(unit)],
         )
         for p_item, units in serial_plan
     ])
@@ -568,18 +583,19 @@ def confirm_draft_sale(sale: Sale, attendant=None):
     items = list(locked_sale.items.select_related('product'))
     if not items:
         raise ValidationError("Draft haina bidhaa yoyote.")
+    if any(item.product is None for item in items):
+        missing = [item.product_name or str(item.pk) for item in items if item.product is None]
+        raise ValidationError(f"Bidhaa '{', '.join(missing)}' haipo tena.")
 
-    for item in items:
-        if item.product is None:
-            raise ValidationError(f"Bidhaa '{item.product_name}' haipo tena.")
-        # A draft records the codes but claims nothing, so checkout is where the
-        # units are locked. A device sold over the counter since the draft was
-        # saved fails here, with its IMEI named, rather than selling twice.
-        units = _plan_line_serials(locked_sale.shop, locked_sale.branch, {
+    serial_plan = _plan_sale_serials(locked_sale.shop, locked_sale.branch, [
+        {
             'product': item.product,
             'quantity': item.quantity,
             'imei_numbers': item.imei_numbers or [],
-        })
+        }
+        for item in items
+    ])
+    for item, (_planned_item, units) in zip(items, serial_plan):
         adjust_inventory(
             product=item.product,
             branch=locked_sale.branch,
@@ -1041,15 +1057,18 @@ def release_sale_units(items):
         return []
 
     # The device may have been re-registered as a fresh unit while it was away
-    # (a trade-in back through the counter). Two in-stock rows with one IMEI is
-    # exactly what the shop's unique constraint forbids, so say so instead of
-    # letting the write raise.
-    imeis = [u.imei_number for u in units if u.imei_number]
-    clashes = sorted(set(
-        InventorySerialItem.objects.filter(
-            status='in_stock', imei_number__in=imeis
-        ).values_list('imei_number', flat=True)
-    ))
+    # (a trade-in back through the counter). Compare every IMEI on the physical
+    # device, but only inside its own shop: model numbers may repeat across shops.
+    imeis = {code for unit in units for code in unit_imeis(unit)}
+    shop_ids = {unit.shop_id for unit in units}
+    clashes = sorted({
+        code
+        for unit in InventorySerialItem.objects.filter(
+            shop_id__in=shop_ids, status='in_stock'
+        ).only('imei_number', 'additional_imei_numbers')
+        for code in unit_imeis(unit)
+        if code in imeis
+    })
     if clashes:
         raise ValidationError(
             'Already re-registered as new units, so they cannot go back on the shelf: '

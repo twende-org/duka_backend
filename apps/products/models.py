@@ -220,6 +220,7 @@ class InventorySerialItem(CoreModel):
         Branch, on_delete=models.SET_NULL, null=True, blank=True, related_name='serial_items'
     )
     imei_number = models.CharField(max_length=100, db_index=True)
+    additional_imei_numbers = models.JSONField(default=list, blank=True)
     serial_number = models.CharField(max_length=100, blank=True, db_index=True)
     status = models.CharField(
         max_length=20, choices=STATUS_CHOICES, default='in_stock', db_index=True

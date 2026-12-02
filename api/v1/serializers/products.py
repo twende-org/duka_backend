@@ -329,7 +329,7 @@ class MasterProductSerializer(serializers.ModelSerializer):
         # Nothing on this table is client-writable in Phase 1.
         read_only_fields = (
             'id', 'created_at', 'updated_at', 'name', 'brand', 'category_name',
-            'niche', 'barcode', 'image_url', 'default_warranty', 'requires_imei',
+            'niche', 'section', 'barcode', 'image_url', 'default_warranty', 'requires_imei',
             'attributes', 'is_verified', 'is_active',
         )
 

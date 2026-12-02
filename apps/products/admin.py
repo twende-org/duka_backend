@@ -1,9 +1,27 @@
 from django.contrib import admin
 
 from apps.products.models import (
-    B2BStockTransfer, B2BStockTransferItem, Category, Inventory, InventoryMovement,
-    Product, StockTransfer, MasterProduct, InventorySerialItem,
+    B2BStockTransfer, B2BStockTransferItem, Category, CatalogSection, Inventory,
+    InventoryMovement, Product, StockTransfer, MasterProduct, InventorySerialItem,
 )
+
+
+@admin.register(CatalogSection)
+class CatalogSectionAdmin(admin.ModelAdmin):
+    """Which shelf of the catalogue a curator is allowed to fill.
+
+    The empty ones are the hiring targets: a section with no rows is a vertical
+    whose shops still fall back to the whole catalogue in the picker.
+    """
+
+    list_display = ('name_sw', 'name', 'key', 'products_in_section', 'is_active', 'sort_order')
+    search_fields = ('name', 'name_sw', 'key')
+    readonly_fields = ('created_at', 'updated_at')
+    ordering = ('sort_order', 'name')
+
+    @admin.display(description='catalogue rows')
+    def products_in_section(self, obj):
+        return obj.products.count()
 
 
 @admin.register(MasterProduct)
@@ -15,10 +33,11 @@ class MasterProductAdmin(admin.ModelAdmin):
     picker respects.
     """
 
-    list_display = ('name', 'brand', 'category_name', 'niche', 'barcode', 'requires_imei',
-                    'is_verified', 'is_active', 'created_at')
-    list_filter = ('niche', 'category_name', 'requires_imei', 'is_verified', 'is_active')
+    list_display = ('name', 'brand', 'category_name', 'section', 'niche', 'barcode',
+                    'requires_imei', 'is_verified', 'is_active', 'created_at')
+    list_filter = ('section', 'niche', 'category_name', 'requires_imei', 'is_verified', 'is_active')
     search_fields = ('name', 'brand', 'barcode', 'category_name')
+    list_select_related = ('section',)
     readonly_fields = ('created_at', 'updated_at')
     ordering = ('name',)
 

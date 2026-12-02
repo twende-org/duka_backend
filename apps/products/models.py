@@ -49,6 +49,36 @@ class MerchantCategory(CoreModel):
     def __str__(self):
         return f"{self.name} ({self.shop.name})"
 
+class CatalogSection(CoreModel):
+    """One curated shelf of the shared catalogue: phones, grocers, salon, hardware.
+
+    Catalogue work is split between people by shop kind, so the split needs a
+    row of its own rather than living in the app: ``shop_category_ids`` holds the
+    setup-wizard ids of the shops this shelf is for, which is how a picker knows
+    a grocer's shop should never be shown handset rows.
+
+    ``key`` deliberately matches the existing ``MasterProduct.niche`` values.
+    ``niche`` stays: serializers, the picker filter and the seeder all speak it,
+    and two columns naming the same shelf is a cheaper debt than breaking a
+    live tap-to-add flow.
+    """
+
+    key = models.SlugField(max_length=50, unique=True)
+    name = models.CharField(max_length=100)
+    name_sw = models.CharField(max_length=100, blank=True)
+    shop_category_ids = models.JSONField(default=list, blank=True)
+    sort_order = models.IntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['sort_order', 'name']
+        verbose_name = 'catalogue section'
+        verbose_name_plural = 'catalogue sections'
+
+    def __str__(self):
+        return self.name_sw or self.name
+
+
 class MasterProduct(CoreModel):
     """Platform-wide catalogue row shared by every shop (Phase 1 tap-to-add).
 
@@ -66,6 +96,9 @@ class MasterProduct(CoreModel):
     # category, the same way the AI intake apply step does.
     category_name = models.CharField(max_length=100, db_index=True)
     niche = models.CharField(max_length=50, default='electronics', db_index=True)
+    section = models.ForeignKey(
+        CatalogSection, on_delete=models.SET_NULL, null=True, blank=True, related_name='products',
+    )
     barcode = models.CharField(max_length=100, blank=True, db_index=True)
     # TextField, matching Product.image_url: the Firestore-era rows this mirrors
     # held base64 data URLs, which URLField would reject on write.

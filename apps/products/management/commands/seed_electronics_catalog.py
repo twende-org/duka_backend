@@ -23,7 +23,7 @@ verified source once the feed exists.
 """
 from django.core.management.base import BaseCommand
 
-from apps.products.models import MasterProduct
+from apps.products.models import CatalogSection, MasterProduct
 
 #: Phone and laptop units are tracked one device at a time; ``requires_imei``
 #: means "unit-tracked" here — IMEI for handsets, serial number for laptops.
@@ -527,6 +527,9 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         apply = options['apply']
         niche = options['niche']
+        # New rows land on their shelf as they are created, so a freshly seeded
+        # database matches the one the sections migration linked in production.
+        section = CatalogSection.objects.filter(key=niche).first()
 
         created = skipped = 0
         for brand, name, category_name, requires_imei, warranty, attributes in CATALOG:
@@ -537,6 +540,7 @@ class Command(BaseCommand):
                     defaults={
                         'category_name': category_name,
                         'niche': niche,
+                        'section': section,
                         'requires_imei': requires_imei,
                         'default_warranty': warranty,
                         'attributes': attributes,

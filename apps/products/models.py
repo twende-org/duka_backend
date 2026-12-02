@@ -79,6 +79,36 @@ class CatalogSection(CoreModel):
         return self.name_sw or self.name
 
 
+class CatalogCategory(CoreModel):
+    """One allowed category name inside a catalogue section.
+
+    ``MasterProduct.category_name`` is not decoration: tap-to-add resolves it
+    into (or creates) the shop's own :class:`Category`, so a typist writing
+    "Televisheni" next to another's "TV" builds two shelves in every merchant's
+    shop from one product. Curators pick these rows instead of typing, which is
+    what keeps one pill per real thing.
+
+    Lowercased uniqueness per section so "Laptops" and "laptops" cannot both
+    exist, the same rule :class:`Category` applies per shop.
+    """
+
+    section = models.ForeignKey(CatalogSection, on_delete=models.CASCADE, related_name='categories')
+    name = models.CharField(max_length=100)
+    is_active = models.BooleanField(default=True)
+    sort_order = models.IntegerField(default=0)
+
+    class Meta:
+        ordering = ['sort_order', 'name']
+        verbose_name = 'catalogue category'
+        verbose_name_plural = 'catalogue categories'
+        constraints = [
+            models.UniqueConstraint('section', Lower('name'), name='uniq_catalogcat_section_lower_name'),
+        ]
+
+    def __str__(self):
+        return self.name
+
+
 class MasterProduct(CoreModel):
     """Platform-wide catalogue row shared by every shop (Phase 1 tap-to-add).
 

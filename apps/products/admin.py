@@ -1,8 +1,9 @@
+from django import forms
 from django.contrib import admin
 
 from apps.products.models import (
-    B2BStockTransfer, B2BStockTransferItem, Category, CatalogSection, Inventory,
-    InventoryMovement, Product, StockTransfer, MasterProduct, InventorySerialItem,
+    B2BStockTransfer, B2BStockTransferItem, Category, CatalogCategory, CatalogSection,
+    Inventory, InventoryMovement, Product, StockTransfer, MasterProduct, InventorySerialItem,
 )
 
 
@@ -14,7 +15,8 @@ class CatalogSectionAdmin(admin.ModelAdmin):
     whose shops still fall back to the whole catalogue in the picker.
     """
 
-    list_display = ('name_sw', 'name', 'key', 'products_in_section', 'is_active', 'sort_order')
+    list_display = ('name_sw', 'name', 'key', 'products_in_section', 'categories_in_section',
+                    'is_active', 'sort_order')
     search_fields = ('name', 'name_sw', 'key')
     readonly_fields = ('created_at', 'updated_at')
     ordering = ('sort_order', 'name')
@@ -22,6 +24,94 @@ class CatalogSectionAdmin(admin.ModelAdmin):
     @admin.display(description='catalogue rows')
     def products_in_section(self, obj):
         return obj.products.count()
+
+    @admin.display(description='allowed words')
+    def categories_in_section(self, obj):
+        return obj.categories.count()
+
+
+@admin.register(CatalogCategory)
+class CatalogCategoryAdmin(admin.ModelAdmin):
+    """The words a curator is allowed to use, held per section.
+
+    A name here is what a merchant's own shelf is later created from, so this is
+    the list that decides whether a vertical has one "Smartphones" pill or three.
+    """
+
+    list_display = ('name', 'section', 'products_using', 'is_active', 'sort_order')
+    list_filter = ('section', 'is_active')
+    search_fields = ('name', 'section__name')
+    readonly_fields = ('created_at', 'updated_at')
+    ordering = ('section', 'sort_order', 'name')
+
+    @admin.display(description='catalogue rows')
+    def products_using(self, obj):
+        return MasterProduct.objects.filter(section=obj.section, category_name__iexact=obj.name).count()
+
+
+class MasterProductAdminForm(forms.ModelForm):
+    """One dropdown does the filing: category, section and lane all follow it.
+
+    ``category_name`` reaches a merchant's shop as a real ``Category`` row when
+    their staff tap a catalogue item in, and ``niche`` is what the picker filters
+    on — so free text here multiplies shelves, and a lane that disagrees with the
+    section hides a row from the very shops it was typed for. Neither is left
+    editable; both are derived from the category picked.
+    """
+
+    catalog_category = forms.ChoiceField(
+        label='Category (chagua kutoka orodha)', choices=(),
+        help_text='Pick from the list. A new word needs its own entry under Catalogue categories first.',
+    )
+
+    class Meta:
+        model = MasterProduct
+        fields = '__all__'
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        categories = (
+            CatalogCategory.objects.select_related('section').filter(is_active=True)
+            .order_by('section__sort_order', 'sort_order', 'name')
+        )
+        grouped = {}
+        for category in categories:
+            grouped.setdefault(str(category.section_id), []).append((str(category.pk), category.name))
+        self.fields['catalog_category'].choices = [('', '— pick a category —')] + [
+            (f'{section.name_sw or section.name}', grouped[str(section.pk)])
+            for section in CatalogSection.objects.filter(is_active=True)
+            if str(section.pk) in grouped
+        ]
+        for field in ('category_name', 'section', 'niche'):
+            self.fields[field].required = False
+            self.fields[field].widget = forms.HiddenInput()
+
+        if self.instance.pk:
+            match = self._matching_category(categories)
+            if match:
+                self.initial['catalog_category'] = str(match.pk)
+
+    def _matching_category(self, categories):
+        row = self.instance
+        pool = categories
+        if row.section_id:
+            scoped = [c for c in pool if c.section_id == row.section_id]
+            pool = scoped or pool
+        return next((c for c in pool if c.name.lower() == (row.category_name or '').lower()), None)
+
+    def clean(self):
+        cleaned = super().clean()
+        pk = cleaned.get('catalog_category')
+        if not pk:
+            return cleaned
+        category = CatalogCategory.objects.select_related('section').filter(pk=pk).first()
+        if category is None:
+            self.add_error('catalog_category', 'That category is no longer listed — pick one from the menu.')
+            return cleaned
+        cleaned['category_name'] = category.name
+        cleaned['section'] = category.section
+        cleaned['niche'] = category.section.key
+        return cleaned
 
 
 @admin.register(MasterProduct)
@@ -33,6 +123,7 @@ class MasterProductAdmin(admin.ModelAdmin):
     picker respects.
     """
 
+    form = MasterProductAdminForm
     list_display = ('name', 'brand', 'category_name', 'section', 'niche', 'barcode',
                     'requires_imei', 'is_verified', 'is_active', 'created_at')
     list_filter = ('section', 'niche', 'category_name', 'requires_imei', 'is_verified', 'is_active')

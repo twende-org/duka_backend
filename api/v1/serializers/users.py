@@ -51,12 +51,19 @@ class AdminUserSerializer(serializers.ModelSerializer):
     corporateProfile = serializers.JSONField(source='corporate_profile', required=False, allow_null=True)
     # The legacy ``createdAt``; Django users are timestamped by ``date_joined``.
     createdAt = serializers.DateTimeField(source='date_joined', read_only=True)
+    # Catalogue curation rights, shown so the team's coverage per vertical is
+    # visible before the next vertical is filled.
+    isCatalogCurator = serializers.BooleanField(source='is_catalog_curator', read_only=True)
+    isCatalogLead = serializers.BooleanField(source='is_catalog_lead', read_only=True)
+    catalogSections = serializers.SerializerMethodField()
+    curatorUntil = serializers.DateTimeField(source='curator_until', read_only=True)
 
     class Meta:
         model = User
         fields = (
             'id', 'email', 'displayName', 'phone', 'accountType',
             'isStaff', 'isSuspended', 'businessProfile', 'corporateProfile', 'createdAt',
+            'isCatalogCurator', 'isCatalogLead', 'catalogSections', 'curatorUntil',
         )
 
     def get_id(self, obj):
@@ -64,6 +71,11 @@ class AdminUserSerializer(serializers.ModelSerializer):
 
     def get_isStaff(self, obj):
         return bool(obj.is_staff or obj.is_superuser)
+
+    def get_catalogSections(self, obj):
+        # Read-only: the verticals a person covers are set by the catalog-curator
+        # action, so the list can show them without offering a way to widen itself.
+        return [section.key for section in obj.catalog_sections.all()]
 
     def to_representation(self, instance):
         data = super().to_representation(instance)

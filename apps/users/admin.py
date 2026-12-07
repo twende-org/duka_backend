@@ -6,11 +6,18 @@ from apps.users.models import CustomerAddress, Subscription, User, WishlistItem
 
 @admin.register(User)
 class UserAdmin(BaseUserAdmin):
-    list_display = ('username', 'email', 'phone', 'display_name', 'account_type', 'is_staff', 'is_suspended', 'is_active')
-    list_filter = ('account_type', 'is_staff', 'is_suspended', 'is_active', 'can_manage_business', 'can_shop', 'can_buy_for_business')
+    list_display = ('username', 'email', 'phone', 'display_name', 'account_type', 'is_staff',
+                    'is_catalog_curator', 'is_catalog_lead', 'is_suspended', 'is_active')
+    list_filter = ('account_type', 'is_staff', 'is_suspended', 'is_active', 'can_manage_business', 'can_shop', 'can_buy_for_business', 'is_catalog_curator', 'is_catalog_lead')
     search_fields = ('username', 'email', 'phone', 'display_name')
+    filter_horizontal = ('catalog_sections',)
     fieldsets = BaseUserAdmin.fieldsets + (
         ('Biashara profile', {'fields': ('phone', 'display_name', 'account_type', 'is_suspended', 'business_profile', 'corporate_profile', 'can_manage_business', 'can_shop', 'can_buy_for_business')}),
+        # Its own group, away from "Staff status": handing out catalogue work must
+        # not happen as a side effect of ticking the box that opens payments,
+        # every shop and the rest of the admin.
+        ('Catalogue curation', {'fields': ('is_catalog_curator', 'is_catalog_lead',
+                                           'catalog_sections', 'curator_until')}),
     )
     add_fieldsets = BaseUserAdmin.add_fieldsets + (
         ('Biashara profile', {'fields': ('phone', 'display_name', 'account_type')}),

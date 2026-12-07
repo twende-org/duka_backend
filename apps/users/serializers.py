@@ -22,6 +22,10 @@ def find_user_by_email(email):
 
 def user_auth_payload(user):
     """Serializable user object shared by all auth endpoints."""
+    # Imported inside the function: the rule lives with the catalogue, and an
+    # expired grant must not be handed to the app as a live one.
+    from apps.core.catalog_policy import curator_section_keys, is_curator, is_lead
+
     return {
         'id': str(user.id),
         'email': user.email,
@@ -40,6 +44,13 @@ def user_auth_payload(user):
         # Platform-admin flag (Django ``is_staff``; the legacy Firestore
         # ``admins/{uid}`` collection) gates the admin area in the app shell.
         'is_staff': bool(user.is_staff or user.is_superuser),
+        # Curation rights ride along so the catalogue tab can appear at sign-in
+        # rather than only after a profile reload. Already expiry-checked here:
+        # the app is never told "curator" about a grant that has run out.
+        'is_catalog_curator': is_curator(user),
+        'is_catalog_lead': is_lead(user),
+        'catalog_sections': curator_section_keys(user),
+        'curator_until': user.curator_until,
         'capabilities': {
             'can_manage_business': user.can_manage_business,
             'can_shop': user.can_shop,
@@ -114,6 +125,12 @@ class EmailTokenObtainPairSerializer(TokenObtainPairSerializer):
 
 class UserProfileSerializer(serializers.ModelSerializer):
     is_staff = serializers.SerializerMethodField()
+    # Curation rights, so the catalogue tab's gate is a profile read rather than a
+    # guess from ``is_staff`` (which would also mean payments and every shop).
+    isCatalogCurator = serializers.SerializerMethodField()
+    isCatalogLead = serializers.SerializerMethodField()
+    catalogSections = serializers.SerializerMethodField()
+    curatorUntil = serializers.DateTimeField(source='curator_until', read_only=True)
     # Self-service view of the legacy ``businessProfile`` map, so the customer
     # pages can read (and the wholesale/corporate flows can write) their own
     # application without going through the staff-only admin endpoint.
@@ -128,11 +145,27 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'id', 'email', 'display_name', 'phone', 'first_name', 'last_name',
             'account_type', 'default_workspace', 'date_joined', 'is_staff',
             'businessProfile', 'corporateProfile',
+            'isCatalogCurator', 'isCatalogLead', 'catalogSections', 'curatorUntil',
         ]
         read_only_fields = ['id', 'email', 'date_joined', 'is_staff']
 
     def get_is_staff(self, obj):
         return bool(obj.is_staff or obj.is_superuser)
+
+    def get_isCatalogCurator(self, obj):
+        from apps.core.catalog_policy import is_curator
+
+        return is_curator(obj)
+
+    def get_isCatalogLead(self, obj):
+        from apps.core.catalog_policy import is_lead
+
+        return is_lead(obj)
+
+    def get_catalogSections(self, obj):
+        from apps.core.catalog_policy import curator_section_keys
+
+        return curator_section_keys(obj)
 
     def to_representation(self, instance):
         data = super().to_representation(instance)

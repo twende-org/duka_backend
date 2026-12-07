@@ -6,8 +6,11 @@ administration. Personal: a caller reads their own subscription and manages
 their own wishlist. User references in the URL may be a Django uuid or a
 Firebase uid, both resolved through ``resolve_app_user``.
 """
+from datetime import datetime, time
+
 from django.db.models import Q
 from django.utils import timezone
+from django.utils.dateparse import parse_date, parse_datetime
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
@@ -19,12 +22,35 @@ from apps.core.permissions import IsPlatformAdmin
 # pyrefly: ignore [missing-import]
 from apps.core.utils import first_param
 # pyrefly: ignore [missing-import]
+from apps.products.models import CatalogSection
+# pyrefly: ignore [missing-import]
 from apps.users.models import CustomerAddress, Subscription, User, WishlistItem
 # pyrefly: ignore [missing-import]
 from api.v1.serializers.users import (
     AddressSerializer, AdminUserSerializer, SubscriptionSerializer, WishlistItemSerializer,
     app_visible_user_id, resolve_app_user,
 )
+
+
+def parse_curator_until(raw):
+    """When a curator's access ends; blank means no deadline.
+
+    A date alone is read as its last instant, because "grant until 2026-12-31"
+    means the day is still workable. An unparseable value is refused rather than
+    silently stored as "never expires" — the wider grant is the unsafe direction.
+    """
+    if raw in (None, ''):
+        return None
+    text = str(raw).strip()
+    current = timezone.get_current_timezone()
+    day = parse_date(text)
+    if day is not None and 'T' not in text and ':' not in text:
+        return timezone.make_aware(datetime.combine(day, time.max), current)
+    value = parse_datetime(text)
+    if value is None:
+        raise ValidationError(
+            {'curatorUntil': 'Use an ISO date-time or date (e.g. 2026-12-31), or null for no deadline.'})
+    return value if timezone.is_aware(value) else timezone.make_aware(value, current)
 
 
 class StaffUserViewSet(viewsets.ModelViewSet):
@@ -41,7 +67,7 @@ class StaffUserViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, IsPlatformAdmin]
 
     def get_queryset(self):
-        queryset = User.objects.all().order_by('-date_joined')
+        queryset = User.objects.prefetch_related('catalog_sections').order_by('-date_joined')
         search = self.request.query_params.get('search')
         if search:
             queryset = queryset.filter(
@@ -68,11 +94,58 @@ class StaffUserViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='system-admin')
     def system_admin(self, request, pk=None):
-        """Grant (default) or revoke the platform-admin flag (``is_staff``)."""
+        """Grant (default) or revoke the platform-admin flag (``is_staff``).
+
+        Superuser-only, though the whole viewset already requires platform admin:
+        ``is_staff`` opens every shop, every account and the payments screen, so an
+        account that merely holds it must not be able to hand it to another — or
+        refresh it on itself after being partly demoted.
+        """
+        if not request.user.is_superuser:
+            raise PermissionDenied('Only a superuser account can change platform-admin access.')
         user = self.get_object()
         make_admin = request.data.get('isSystemAdmin', True)
         user.is_staff = bool(make_admin)
         user.save(update_fields=['is_staff'])
+        return Response(self.get_serializer(user).data)
+
+    @action(detail=True, methods=['post'], url_path='catalog-curator')
+    def catalog_curator(self, request, pk=None):
+        """Give one account catalogue-curation rights over named verticals.
+
+        This is the grant a typing team needs, and it never touches ``is_staff``:
+        the job is filing product rows, not reading every shop's takings. Revoking
+        clears the verticals and the lead flag too, so a rehired curator is
+        re-scoped on purpose rather than by an old list quietly coming back.
+        """
+        if not request.user.is_superuser:
+            raise PermissionDenied('Only a superuser account can grant catalogue access.')
+        user = self.get_object()
+        data = request.data if isinstance(request.data, dict) else {}
+
+        user.is_catalog_curator = bool(data.get('isCurator', user.is_catalog_curator))
+        if not user.is_catalog_curator:
+            user.is_catalog_lead = bool(data.get('isLead', False))
+            user.curator_until = None
+            user.catalog_sections.clear()
+            user.save(update_fields=['is_catalog_curator', 'is_catalog_lead', 'curator_until'])
+            return Response(self.get_serializer(user).data)
+
+        user.is_catalog_lead = bool(data.get('isLead', user.is_catalog_lead))
+        if 'curatorUntil' in data or 'until' in data:
+            raw = data.get('curatorUntil', data.get('until'))
+            user.curator_until = parse_curator_until(raw)
+        if 'sections' in data or 'catalogSections' in data:
+            keys = data.get('catalogSections', data.get('sections')) or []
+            if isinstance(keys, str):
+                keys = [key for key in keys.split(',') if key.strip()]
+            unknown = [key for key in keys if not CatalogSection.objects.filter(key__iexact=key).exists()]
+            if unknown:
+                raise ValidationError({'sections': f'Unknown catalogue vertical(s): {", ".join(unknown)}'})
+            user.catalog_sections.set(
+                CatalogSection.objects.filter(key__in=[key.strip().lower() for key in keys])
+            )
+        user.save(update_fields=['is_catalog_curator', 'is_catalog_lead', 'curator_until'])
         return Response(self.get_serializer(user).data)
 
     def perform_destroy(self, instance):

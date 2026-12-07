@@ -42,6 +42,23 @@ class User(AbstractUser):
     # suspended user can still be re-activated and their data stays intact.
     is_suspended = models.BooleanField(default=False)
 
+    # Catalogue curation rights, kept apart from ``is_staff`` on purpose: that
+    # flag is the whole platform-admin surface (every shop, every user, the
+    # payments and Django admin), and a typist filling product rows needs none of
+    # it. ``is_catalog_lead`` is the senior curator — the only one who publishes
+    # another person's row and adds new shelf words.
+    is_catalog_curator = models.BooleanField(default=False)
+    is_catalog_lead = models.BooleanField(default=False)
+    # Which verticals this person may file into. Empty means no access at all,
+    # never "all of them", so a hire mistake cannot reach the whole catalogue.
+    catalog_sections = models.ManyToManyField(
+        'products.CatalogSection', blank=True, related_name='curators'
+    )
+    # Curator teams are hired per vertical and leave when it is filled, so a
+    # grant expires on its own instead of waiting for someone to remember it.
+    # Null means no deadline (a lead, or a grant that simply has none yet).
+    curator_until = models.DateTimeField(null=True, blank=True)
+
     # Legacy ``businessProfile`` map (companyName, tin, vrn, status, category,
     # creditLimit, creditBalance, approvedAt). JSON because the shape is owned
     # by the client and empty means "no wholesale application".

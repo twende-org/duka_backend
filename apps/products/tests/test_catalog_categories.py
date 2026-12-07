@@ -47,10 +47,11 @@ class CatalogCategoryVocabularyTests(TestCase):
 
         seed_migration.create_categories(global_apps, None)
 
-        # One entry, spelled the way the rows mostly spell it.
-        self.assertEqual(
-            list(CatalogCategory.objects.filter(section=vehicles).values_list('name', flat=True)),
-            ['Tyres'])
+        # One entry, spelled the way the rows mostly spell it — and the vertical's
+        # own seeded words stay listed beside it.
+        tyres = CatalogCategory.objects.filter(section=vehicles, name__iexact='tyres')
+        self.assertEqual(list(tyres.values_list('name', flat=True)), ['Tyres'])
+        self.assertTrue(CatalogCategory.objects.filter(section=vehicles, name='Cars').exists())
 
     def test_the_fill_can_run_twice_without_breaking(self):
         electronics = CatalogSection.objects.get(key='electronics')
@@ -65,9 +66,22 @@ class CatalogCategoryVocabularyTests(TestCase):
         self.assertIn('Smartphones', names)
         self.assertIn('Chargers & Cables', names)
 
-    def test_a_section_has_no_categories_belonging_elsewhere(self):
+    def test_every_vertical_has_a_menu_of_its_own(self):
+        # A curator must be able to file the second vertical without an admin
+        # inventing words at runtime: twelve shelf names per section, each with
+        # the Swahili label its pill will show.
+        for section in CatalogSection.objects.filter(is_active=True):
+            with self.subTest(section=section.key):
+                words = list(section.categories.values_list('name', 'name_sw'))
+                self.assertGreaterEqual(len(words), 12)
+                self.assertTrue(all(name_sw for _, name_sw in words))
+
+    def test_the_grocer_s_words_are_the_grocer_s_own(self):
         food = CatalogSection.objects.get(key='food')
-        self.assertEqual(list(food.categories.values_list('name', flat=True)), [])
+        names = set(food.categories.values_list('name', flat=True))
+        self.assertIn('Beverages', names)
+        self.assertIn('Cooking Oil', names)
+        self.assertNotIn('Smartphones', names)
 
     def test_two_spellings_of_one_name_cannot_both_exist(self):
         electronics = CatalogSection.objects.get(key='electronics')
@@ -177,4 +191,17 @@ class MasterProductCategoryFormTests(TestCase):
             if isinstance(options, list)
         }
         self.assertIn('Elektroniki na Teknolojia', group_labels)
-        self.assertNotIn('Chakula na Vyakula', group_labels)  # nothing listed there yet
+        # Every vertical has words now, so a food curator's section is selectable
+        # on the same page a phones curator uses.
+        self.assertIn('Chakula na Vyakula', group_labels)
+
+    def test_a_pill_word_carries_its_swahili_label_into_the_menu(self):
+        # The dropdown shows the label people read, not the English key that lands
+        # in the merchant's own Category row.
+        food = CatalogSection.objects.get(key='food')
+        beverages = CatalogCategory.objects.get(section=food, name='Beverages')
+        self.assertEqual(beverages.name_sw, 'Vinywaji')
+
+        form = MasterProductAdminForm({**self.data, 'catalog_category': str(beverages.pk)})
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.save().category_name, 'Beverages')

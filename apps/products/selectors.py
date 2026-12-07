@@ -1,10 +1,10 @@
-from django.db.models import BooleanField, Exists, Min, OuterRef, QuerySet, Sum, Value
+from django.db.models import BooleanField, Count, Exists, Min, OuterRef, QuerySet, Sum, Value
 from django.db.models.functions import Coalesce
 
 # pyrefly: ignore [missing-import]
 from apps.core.search import SearchField, search_queryset
 # pyrefly: ignore [missing-import]
-from apps.products.models import MasterProduct, Product
+from apps.products.models import CatalogCategory, CatalogSection, MasterProduct, Product
 # pyrefly: ignore [missing-import]
 from apps.shops.models import Shop
 
@@ -98,6 +98,99 @@ MASTER_PRODUCT_SEARCH_FIELDS = (
 )
 
 
+def catalog_lanes_for_shop(shop: Shop) -> list:
+    """The catalogue lanes (``MasterProduct.niche`` values) a shop is entitled to.
+
+    ``CatalogSection.shop_category_ids`` holds the setup-wizard ids the shelf was
+    built for, so this join lives in the data rather than in client code: seeding
+    a vertical lights up that vertical's shops on its own, with no app release.
+
+    Matching is done in Python, not SQL: JSON-list containment over
+    ``shop_category_ids`` is Postgres-only, and twelve sections are cheaper to
+    scan than a second query path that breaks on the CI database.
+    """
+    picks = {str(pick) for pick in (shop.productCategories or [])}
+    if not picks:
+        return []
+    lanes = []
+    for section in CatalogSection.objects.filter(is_active=True).order_by('sort_order'):
+        if picks & {str(pick) for pick in (section.shop_category_ids or [])}:
+            lanes.append(section.key)
+    return lanes
+
+
+def _apply_lane_filter(products, *, niche: str = None, niches: list = None):
+    """Scope a catalogue queryset to a merchant's lanes, falling back when empty.
+
+    A lane with no seeded rows yet would hand that merchant an empty picker, so
+    an empty slice drops the filter and the whole catalogue shows. Lane filtering
+    therefore starts by itself the day a lane's data lands.
+    """
+    if niche:
+        return products.filter(niche=niche)
+    if niches:
+        scoped = products.filter(niche__in=niches)
+        if scoped.exists():
+            return scoped
+    return products
+
+
+def catalog_facets(*, shop: Shop = None, niche: str = None, niches: list = None):
+    """Category and brand counts for the slice a picker is about to browse.
+
+    Counts are taken over the whole lane, never over the rows a page happens to
+    have loaded: a filter rail assembled from fetched rows changes shape as the
+    merchant scrolls and hides every word past the first pages.
+
+    ``category_name``/``brand`` are deliberately not applied here — the rail must
+    stay complete while one of them is selected.
+    """
+    if niches is None and shop is not None:
+        niches = catalog_lanes_for_shop(shop)
+    products = _apply_lane_filter(
+        MasterProduct.objects.filter(is_active=True), niche=niche, niches=niches
+    )
+    labels = _category_labels(products)
+    categories = list(
+        products.exclude(category_name='').values('category_name')
+        .annotate(count=Count('id')).order_by('-count', 'category_name')
+    )
+    brands = list(
+        products.exclude(brand='').values('brand')
+        .annotate(count=Count('id')).order_by('-count', 'brand')
+    )
+    return {
+        'categories': [
+            {
+                'name': row['category_name'],
+                'nameSw': labels.get(row['category_name'].lower(), ''),
+                'count': row['count'],
+            }
+            for row in categories
+        ],
+        'brands': [{'name': row['brand'], 'count': row['count']} for row in brands],
+    }
+
+
+def _category_labels(products) -> dict:
+    """Swahili label for each word the sliced rows carry, keyed lowercase.
+
+    Read off the slice rather than the requested lanes: when an unseeded lane
+    falls back to showing everything, the words from the other sections need
+    their labels too. Words no row carries, and words typed before any list
+    existed, come back unlabelled and the client shows the stored name.
+    """
+    niches = [niche for niche in products.values_list('niche', flat=True).distinct() if niche]
+    sections = CatalogSection.objects.filter(is_active=True)
+    if niches:
+        sections = sections.filter(key__in=niches)
+    labels = {}
+    for row in CatalogCategory.objects.filter(section__in=sections, is_active=True) \
+            .exclude(name_sw='').values_list('name', 'name_sw'):
+        labels.setdefault(row[0].lower(), row[1])
+    return labels
+
+
 def search_master_products(*, query: str = '', niche: str = None,
                            niches: list = None,
                            category_name: str = None, brand: str = None,
@@ -112,22 +205,20 @@ def search_master_products(*, query: str = '', niche: str = None,
     With ``shop`` set, each row is annotated ``already_added`` so the picker can
     show what the merchant already carries instead of offering a second tap.
 
-    ``niches`` scopes the picker to the merchant's catalog lanes. A lane with
-    no seeded rows yet would hand that merchant an empty picker, so when the
-    scoped slice is empty the filter is dropped and the whole catalogue shows —
-    lane filtering therefore starts by itself the day a lane's data lands.
+    An explicit ``niches`` list always wins (it is how a caller overrides the
+    shop's own lanes); without one, ``shop`` resolves its lanes from the section
+    table — see :func:`catalog_lanes_for_shop`.
 
     Returns a queryset for a browse (no meaningful ``query``) and a ranked list
     for a search, exactly like :func:`apps.core.search.search_queryset`; callers
     must pass the result straight to the paginator, which accepts both.
     """
-    products = MasterProduct.objects.filter(is_active=True)
-    if niche:
-        products = products.filter(niche=niche)
-    elif niches:
-        scoped = products.filter(niche__in=niches)
-        if scoped.exists():
-            products = scoped
+    if niches is None and not niche and shop is not None:
+        niches = catalog_lanes_for_shop(shop)
+
+    products = _apply_lane_filter(
+        MasterProduct.objects.filter(is_active=True), niche=niche, niches=niches
+    )
     if category_name:
         products = products.filter(category_name__iexact=category_name)
     if brand:

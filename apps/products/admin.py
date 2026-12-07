@@ -38,9 +38,9 @@ class CatalogCategoryAdmin(admin.ModelAdmin):
     the list that decides whether a vertical has one "Smartphones" pill or three.
     """
 
-    list_display = ('name', 'section', 'products_using', 'is_active', 'sort_order')
+    list_display = ('name_sw', 'name', 'section', 'products_using', 'is_active', 'sort_order')
     list_filter = ('section', 'is_active')
-    search_fields = ('name', 'section__name')
+    search_fields = ('name', 'name_sw', 'section__name')
     readonly_fields = ('created_at', 'updated_at')
     ordering = ('section', 'sort_order', 'name')
 
@@ -76,7 +76,7 @@ class MasterProductAdminForm(forms.ModelForm):
         )
         grouped = {}
         for category in categories:
-            grouped.setdefault(str(category.section_id), []).append((str(category.pk), category.name))
+            grouped.setdefault(str(category.section_id), []).append((str(category.pk), category.label()))
         self.fields['catalog_category'].choices = [('', '— pick a category —')] + [
             (f'{section.name_sw or section.name}', grouped[str(section.pk)])
             for section in CatalogSection.objects.filter(is_active=True)

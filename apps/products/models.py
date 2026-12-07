@@ -94,6 +94,11 @@ class CatalogCategory(CoreModel):
 
     section = models.ForeignKey(CatalogSection, on_delete=models.CASCADE, related_name='categories')
     name = models.CharField(max_length=100)
+    # The Swahili label a curator and a merchant actually read on the pill. The
+    # English ``name`` is what lands in the shop's own ``Category`` row on a tap,
+    # so it stays the wizard's wording; the label lives here rather than in a
+    # client-side table so a new vertical needs no app release to be named.
+    name_sw = models.CharField(max_length=100, blank=True)
     is_active = models.BooleanField(default=True)
     sort_order = models.IntegerField(default=0)
 
@@ -107,6 +112,14 @@ class CatalogCategory(CoreModel):
 
     def __str__(self):
         return self.name
+
+    def label(self) -> str:
+        """What a curator reads: the Swahili name, with the English key it files under.
+
+        ``name`` stays visible because it is what lands in the merchant's own
+        ``Category`` row on a tap, while ``name_sw`` is what their pill shows.
+        """
+        return f'{self.name_sw} ({self.name})' if self.name_sw else self.name
 
 
 class MasterProduct(CoreModel):

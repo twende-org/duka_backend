@@ -7,7 +7,7 @@ from api.v1.views.public import (
 from api.v1.views.products import (
     ProductViewSet, CategoryViewSet, MerchantCategoryViewSet,
     InventoryViewSet, InventoryMovementViewSet, StockTransferViewSet,
-    MasterProductSearchView,
+    MasterProductSearchView, MasterProductFacetsView,
 )
 from api.v1.views.transfers import B2BStockTransferViewSet
 from api.v1.views.sales import SalesViewSet, OrderViewSet
@@ -128,7 +128,9 @@ urlpatterns = [
     path('public/trending-searches/', PublicTrendingSearchesView.as_view(), name='public-trending-searches'),
     # Shared master catalog picker (Phase 1 tap-to-add). Standalone path, not a
     # router resource: the ranked selector returns a list, which a ViewSet's
-    # detail route cannot look up.
+    # detail route cannot look up. Facets first so the rails are served from the
+    # whole lane, not from whatever pages the merchant has scrolled through.
+    path('master-products/facets/', MasterProductFacetsView.as_view(), name='master-product-facets'),
     path('master-products/', MasterProductSearchView.as_view(), name='master-product-search'),
     # Customer portal: cross-shop, caller-scoped reads (not router resources).
     path('portal/orders/', PortalOrderListView.as_view(), name='portal-orders'),

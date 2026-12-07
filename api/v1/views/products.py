@@ -20,7 +20,7 @@ from apps.products.services import (
     adjust_inventory, bulk_import_products, bulk_tap_to_add_products,
     register_serial_items,
 )
-from apps.products.selectors import search_master_products
+from apps.products.selectors import catalog_facets, search_master_products
 from apps.shops.models import Branch, Shop
 from apps.shops.services import ensure_main_branch
 from apps.shops.permissions import ShopScopedQuerysetMixin, assert_shop_access, MANAGEMENT_ROLES
@@ -294,6 +294,37 @@ class MasterProductSearchView(APIView):
         page = paginator.paginate_queryset(results, request, view=self)
         serializer = MasterProductSerializer(page if page is not None else results, many=True)
         return paginator.get_paginated_response(serializer.data)
+
+
+class MasterProductFacetsView(APIView):
+    """``GET /api/v1/master-products/facets/?shopId=`` — the picker's filter rails.
+
+    Category and brand counts for the whole lane a shop browses, so the rails
+    list every word in that vertical instead of only the words on the pages the
+    merchant has scrolled through. Same shop gate as the search endpoint: this
+    counts one shop's view of the catalogue, so the id is access-checked.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        params = request.query_params
+        shop = None
+        shop_ref = first_param(params, 'shop_id', 'shopId')
+        if shop_ref:
+            pk = resolve_legacy_pk(Shop, shop_ref)
+            shop = Shop.objects.filter(pk=pk).first() if pk else None
+            if shop is not None:
+                assert_shop_access(request.user, shop.id)
+
+        niches = []
+        for chunk in params.getlist('niches'):
+            niches.extend(part.strip() for part in chunk.split(',') if part.strip())
+
+        niche = (first_param(params, 'niche') or '').strip() or None
+        return Response(catalog_facets(
+            shop=shop, niche=niche, niches=niches or None,
+        ))
 
 
 class CategoryViewSet(LegacyLookupMixin, ShopScopedQuerysetMixin, viewsets.ModelViewSet):

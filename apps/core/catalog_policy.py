@@ -10,6 +10,8 @@ A section grant is the ceiling: an empty ``catalog_sections`` means no access, s
 mis-clicked grant cannot expose the whole catalogue, and a grant with a past
 ``curator_until`` stops working on its own without anyone remembering to revoke it.
 """
+from datetime import timedelta
+
 from django.utils import timezone
 
 # pyrefly: ignore [missing-import]
@@ -52,8 +54,25 @@ def curator_section_keys(user) -> list:
     )
 
 
+def readable_section_keys(user) -> list:
+    """What this person may see. A lead reads every vertical, files in their own.
+
+    Reviewing another team's queue means being able to open it, and a lead who can
+    only see their own vertical cannot notice that the phones queue is empty.
+    """
+    if user is None or not getattr(user, 'is_authenticated', False):
+        return []
+    if user.is_superuser or is_lead(user):
+        return list(CatalogSection.objects.filter(is_active=True).values_list('key', flat=True))
+    return curator_section_keys(user)
+
+
 def can_write_section(user, section_key: str) -> bool:
     return bool(section_key) and section_key in curator_section_keys(user)
+
+
+def can_read_section(user, section_key: str) -> bool:
+    return bool(section_key) and section_key in readable_section_keys(user)
 
 
 def can_write_row(user, row) -> bool:
@@ -72,5 +91,39 @@ def can_write_row(user, row) -> bool:
     # Teammates' rows are visible but not editable, so one vertical cannot end up
     # with two people overwriting each other's typing. Rows filed before the
     # review queue existed (no submitter) stay editable by anyone in the vertical.
-    owner = getattr(row, 'submitted_by_id', None)
-    return owner is None or str(owner) == str(user.pk)
+    owner = getattr(row, 'submitted_by', '') or ''
+    return not owner or owner == str(user.pk)
+
+
+#: How many rows one person may file or edit per day. A typo at fifteen an hour is
+#: a typo; the same typo at four hundred pollutes every shop that taps them in.
+CURATOR_DAILY_WRITE_CAP = 150
+#: How long a switched-off row can be put back from its own audit snapshot.
+CATALOG_UNDO_WINDOW_DAYS = 7
+
+
+def seconds_to_daily_reset(user) -> int:
+    """Retry-After for a capped curator: the cap is per local day, not per hour."""
+    now = timezone.localtime()
+    midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(60, int((midnight - now).total_seconds()))
+
+
+def writes_left_today(user) -> int:
+    """Edits this account may still make today. ``-1`` means no cap (superuser).
+
+    Counted from ``CatalogEdit``, which the server writes on every catalogue
+    change — the client cannot talk its way past the cap by not counting itself.
+    """
+    if user is None or not getattr(user, 'is_authenticated', False):
+        return 0
+    if user.is_superuser:
+        return -1
+    # Imported here: the audit trail lives with the catalogue, and this module is
+    # the only place allowed to decide what a curator may do with it.
+    from apps.products.models import CatalogEdit
+
+    used = CatalogEdit.objects.filter(
+        editor=str(user.pk), action__in=('created', 'edited'), created_at__date=timezone.localdate(),
+    ).count()
+    return max(0, CURATOR_DAILY_WRITE_CAP - used)

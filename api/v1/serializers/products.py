@@ -1,9 +1,13 @@
 from rest_framework import serializers
 from apps.products.models import (
     Product, Category, MerchantCategory, Inventory, InventoryMovement, StockTransfer,
-    MasterProduct, InventorySerialItem,
+    CatalogCategory, MasterProduct, InventorySerialItem,
 )
 from apps.shops.models import Shop, Branch
+# pyrefly: ignore [missing-import]
+from apps.core.catalog_policy import can_write_section
+# pyrefly: ignore [missing-import]
+from apps.products.services import catalog_barcode_clash, catalog_name_clash
 from apps.core.legacy import LegacyPrimaryKeyRelatedField, app_id
 from django.contrib.auth import get_user_model
 from django.utils.text import slugify
@@ -332,6 +336,142 @@ class MasterProductSerializer(serializers.ModelSerializer):
             'niche', 'section', 'barcode', 'image_url', 'default_warranty', 'requires_imei',
             'attributes', 'is_verified', 'is_active',
         )
+
+
+class MasterProductCuratorSerializer(serializers.ModelSerializer):
+    """A catalogue row as the curation tab reads and files it.
+
+    Two rules do the protecting here.
+
+    A curator picks a ``category`` id instead of typing a word. That word reaches
+    every merchant's shop as a real ``Category`` row when their staff tap a row in,
+    so the free-text field — and ``section``/``niche`` with it — is derived from the
+    pick, exactly as the Django admin form already does. A client cannot mint a
+    second spelling of a shelf.
+
+    ``is_active``, ``review_status`` and ``is_verified`` are not writable. Those are
+    the publish decision, and publishing belongs to a lead on someone else's row —
+    otherwise the person typing 150 products a day also decides they are true.
+    """
+
+    category = serializers.UUIDField(required=False, allow_null=True)
+    categoryName = serializers.CharField(source='category_name', read_only=True)
+    categorySw = serializers.SerializerMethodField()
+    sectionKey = serializers.SerializerMethodField()
+    imageUrl = serializers.CharField(source='image_url', required=False, allow_blank=True, allow_null=True)
+    defaultWarranty = serializers.CharField(source='default_warranty', required=False, allow_blank=True)
+    requiresImei = serializers.BooleanField(source='requires_imei', required=False)
+    isVerified = serializers.BooleanField(source='is_verified', read_only=True)
+    isActive = serializers.BooleanField(source='is_active', read_only=True)
+    reviewStatus = serializers.CharField(source='review_status', read_only=True)
+    submittedByEmail = serializers.CharField(source='submitted_by_email', read_only=True)
+    submittedAt = serializers.DateTimeField(source='submitted_at', read_only=True)
+    publishedByEmail = serializers.CharField(source='published_by_email', read_only=True)
+    publishedAt = serializers.DateTimeField(source='published_at', read_only=True)
+    createdAt = serializers.DateTimeField(source='created_at', read_only=True)
+    updatedAt = serializers.DateTimeField(source='updated_at', read_only=True)
+
+    class Meta:
+        model = MasterProduct
+        fields = (
+            'id', 'name', 'brand', 'category', 'categoryName', 'categorySw', 'section',
+            'sectionKey', 'niche', 'barcode', 'imageUrl', 'defaultWarranty', 'requiresImei',
+            'attributes', 'isVerified', 'isActive', 'reviewStatus', 'submittedByEmail',
+            'submittedAt', 'publishedByEmail', 'publishedAt', 'createdAt', 'updatedAt',
+        )
+        read_only_fields = ('id', 'section', 'niche', 'is_verified', 'is_active', 'review_status')
+
+    def get_categorySw(self, obj):
+        listed = self._listed(obj)
+        return listed.name_sw if listed else ''
+
+    def get_sectionKey(self, obj):
+        return obj.section.key if obj.section else obj.niche
+
+    def _listed(self, obj):
+        if not obj.category_name:
+            return None
+        return CatalogCategory.objects.filter(
+            section_id=obj.section_id, name__iexact=obj.category_name,
+        ).first() if obj.section_id else CatalogCategory.objects.filter(
+            section__key=obj.niche, name__iexact=obj.category_name,
+        ).first()
+
+    def validate_name(self, value):
+        name = ' '.join(str(value or '').split())
+        if not name:
+            raise serializers.ValidationError('A product needs a name.')
+        return name
+
+    def validate_brand(self, value):
+        return ' '.join(str(value or '').split())
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        instance = self.instance
+        pick = attrs.pop('category', None)
+        if pick is None:
+            # An edit that leaves the category alone keeps the row in its own
+            # vertical; a new row has no vertical until a word is picked.
+            if instance is None or not instance.category_name:
+                raise serializers.ValidationError({
+                    'category': 'Pick a category from the list — the shelf a merchant '
+                                'taps into is built from that word.'
+                })
+        else:
+            listed = CatalogCategory.objects.select_related('section').filter(
+                pk=pick, is_active=True,
+            ).first()
+            if listed is None:
+                raise serializers.ValidationError({
+                    'category': 'That category is no longer listed. Ask a catalogue lead '
+                                'to add the word, then pick it.'
+                })
+            if instance is not None and instance.section_id and instance.section_id != listed.section_id:
+                raise serializers.ValidationError({
+                    'category': f'That word belongs to "{listed.section.name}", but this row '
+                                f'sits in "{instance.section.name}". File it there instead.'
+                })
+            request = self.context.get('request')
+            if request is not None and not can_write_section(request.user, listed.section.key):
+                # The vertical ceiling, enforced on the pick rather than on a form
+                # field the tab hides: a phones curator cannot reach the grocery
+                # shelf by posting a grocery word it never showed them.
+                raise serializers.ValidationError({
+                    'category': f'"{listed.name}" belongs to "{listed.section.name}", '
+                                'which is not one of your verticals.',
+                })
+            attrs['category_name'] = listed.name
+            attrs['section'] = listed.section
+            attrs['niche'] = listed.section.key
+        self._reject_duplicate(attrs, instance)
+        return attrs
+
+    def _reject_duplicate(self, attrs, instance):
+        """The same product under another spelling, or a code already on the shelf.
+
+        Rejected in code, not by a unique constraint: the live table has none yet,
+        and adding one before the duplicate scan reads clean aborts ``migrate`` in
+        the middle of a deploy. Rejected rows do not clash — a curator is allowed to
+        re-file something a lead turned down, and pending rows do count, so two
+        people cannot queue the same product twice.
+        """
+        name = attrs.get('name') or getattr(instance, 'name', '')
+        brand = attrs.get('brand', getattr(instance, 'brand', ''))
+        clash = catalog_name_clash(name, brand, exclude=instance)
+        if clash is not None:
+            raise serializers.ValidationError({
+                'name': f'"{str(clash).strip()}" is already in the catalogue as '
+                        f'{clash.review_status}. Edit that row instead of adding a second one.',
+            })
+
+        code = attrs.get('barcode', getattr(instance, 'barcode', ''))
+        other = catalog_barcode_clash(code, exclude=instance)
+        if other is not None:
+            raise serializers.ValidationError({
+                'barcode': f'That code is already filed under "{str(other).strip()}". '
+                           'Edit that row instead.',
+            })
 
 
 class SerialNumberInputSerializer(serializers.Serializer):

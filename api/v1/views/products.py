@@ -1,26 +1,41 @@
+from collections import Counter
+from datetime import timedelta
+
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied, Throttled
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from django.core.exceptions import ValidationError
 from django.db.models import F, Q
+from django.utils import timezone
 
 from apps.products.models import (
     Product, Category, MerchantCategory, Inventory, InventoryMovement, StockTransfer,
-    MasterProduct, InventorySerialItem,
+    CatalogCategory, CatalogEdit, CatalogSection, MasterProduct, InventorySerialItem,
 )
 from api.v1.serializers.products import (
     ProductSerializer, CategorySerializer, MerchantCategorySerializer,
     InventorySerializer, InventoryMovementSerializer, StockTransferSerializer,
-    MasterProductSerializer, TapToAddSerializer, SerialItemSerializer,
-    SerialBulkAddSerializer,
+    MasterProductSerializer, MasterProductCuratorSerializer, TapToAddSerializer,
+    SerialItemSerializer, SerialBulkAddSerializer,
 )
 from apps.products.services import (
     adjust_inventory, bulk_import_products, bulk_tap_to_add_products,
-    register_serial_items,
+    catalog_snapshot, log_catalog_edit, register_serial_items,
 )
 from apps.products.selectors import catalog_facets, search_master_products
+# pyrefly: ignore [missing-import]
+from apps.core.permissions import IsCatalogCurator, IsCatalogLead
+# pyrefly: ignore [missing-import]
+from apps.core.catalog_policy import (
+    CATALOG_UNDO_WINDOW_DAYS, CURATOR_DAILY_WRITE_CAP, can_read_section, can_write_section,
+    curator_section_keys, is_lead, readable_section_keys, seconds_to_daily_reset,
+    writes_left_today,
+)
 from apps.shops.models import Branch, Shop
 from apps.shops.services import ensure_main_branch
 from apps.shops.permissions import ShopScopedQuerysetMixin, assert_shop_access, MANAGEMENT_ROLES
@@ -325,6 +340,348 @@ class MasterProductFacetsView(APIView):
         return Response(catalog_facets(
             shop=shop, niche=niche, niches=niches or None,
         ))
+
+
+        niche = (first_param(params, 'niche') or '').strip() or None
+        return Response(catalog_facets(
+            shop=shop, niche=niche, niches=niches or None,
+        ))
+
+
+class CatalogMasterProductViewSet(viewsets.ModelViewSet):
+    """``/api/v1/catalog/master-products/`` — the curation surface for a typing team.
+
+    Three things make this safe to open to staff who are not platform admins:
+
+    * Scope. A curator lists and files inside their own verticals; a lead reads
+      every vertical and is the only one who turns a row on. The rule lives in
+      ``apps.core.catalog_policy``, not here, so a route added later cannot
+      re-invent a weaker one.
+    * Nothing publishes itself. A filed row is saved ``is_active=False`` and stays
+      invisible to every merchant until a lead publishes it — and a lead cannot
+      publish the row they typed, which is what stops one person's bad day from
+      reaching a thousand shops.
+    * Everything is attributed and reversible. Each change writes a ``CatalogEdit``
+      with the state it replaced, which is also what ``restore/`` puts back.
+
+    ``PUT`` is not offered: a partial edit is the only thing a form on a phone does.
+    """
+
+    serializer_class = MasterProductCuratorSerializer
+    permission_classes = [IsAuthenticated, IsCatalogCurator]
+    throttle_scope = 'catalog_write'
+    http_method_names = ['get', 'post', 'patch', 'delete', 'head', 'options']
+    REVIEW_ACTIONS = ('publish', 'reject', 'restore')
+
+    def get_permissions(self):
+        if self.action in self.REVIEW_ACTIONS:
+            # The review actions judge whoever filed the row, so the object check on
+            # the editing path — "is this your row to type?" — is the wrong question
+            # here. Scope is decided inside each action instead.
+            return [IsAuthenticated()]
+        return [IsAuthenticated(), IsCatalogCurator()]
+
+    def get_throttles(self):
+        # Only writes are rate-limited: a lead working through the queue reads all
+        # morning, and that is not the flood this rate exists to stop.
+        if self.request.method in ('GET', 'HEAD', 'OPTIONS'):
+            return []
+        return [ScopedRateThrottle()]
+
+    def get_queryset(self):
+        user = self.request.user
+        keys = readable_section_keys(user)
+        rows = MasterProduct.objects.select_related('section').order_by('-updated_at')
+        if not user.is_superuser:
+            if not keys:
+                return MasterProduct.objects.none()
+            # Rows typed before their vertical was linked are named only by niche;
+            # treating them as nobody's would hide live catalogue rows from the
+            # people hired to fix them.
+            rows = rows.filter(Q(section__key__in=keys) | Q(section__isnull=True, niche__in=keys))
+
+        params = self.request.query_params
+        section = first_param(params, 'section')
+        if section:
+            rows = rows.filter(Q(section__key=section) | Q(section__isnull=True, niche=section))
+        review = first_param(params, 'review_status', 'reviewStatus')
+        if review and review != 'all':
+            wanted = [part.strip() for part in review.split(',') if part.strip()]
+            rows = rows.filter(review_status__in=wanted)
+        mine = first_param(params, 'mine')
+        if mine and str(mine).lower() in LOW_STOCK_TRUTHY:
+            rows = rows.filter(submitted_by=str(user.pk))
+        search = (params.get('search') or params.get('q') or '').strip()
+        if search:
+            rows = rows.filter(
+                Q(name__icontains=search) | Q(brand__icontains=search) | Q(barcode__icontains=search)
+            )
+        return rows
+
+    def perform_create(self, serializer):
+        self._raise_if_capped()
+        user = self.request.user
+        row = serializer.save(
+            review_status='pending', is_active=False,
+            submitted_by=str(user.pk),
+            submitted_by_email=user.email or user.username or '',
+            submitted_at=timezone.now(),
+        )
+        log_catalog_edit(row, user, 'created', {}, catalog_snapshot(row))
+
+    def perform_update(self, serializer):
+        self._raise_if_capped()
+        before = catalog_snapshot(serializer.instance)
+        row = serializer.save()
+        log_catalog_edit(row, self.request.user, 'edited', before, catalog_snapshot(row))
+
+    def perform_destroy(self, instance):
+        """Switch the row off; never delete it.
+
+        ``Product.master_product`` is ``SET_NULL``, so a hard delete silently
+        unlinks every shop that carries the row — their provenance, their future
+        restocks from the catalogue, gone. A lead can undo this from the audit row.
+        """
+        before = catalog_snapshot(instance)
+        instance.is_active = False
+        instance.review_status = 'rejected'
+        instance.save(update_fields=['is_active', 'review_status', 'updated_at'])
+        log_catalog_edit(instance, self.request.user, 'retired', before, catalog_snapshot(instance))
+
+    @action(detail=True, methods=['post'])
+    def publish(self, request, pk=None):
+        """Turn a filed row on for every matching shop. Lead work, not the typist's."""
+        row = self.get_object()
+        self._require_lead(request.user)
+        self._require_not_own_row(row, request.user, 'publish')
+        if row.is_active and row.review_status == 'approved':
+            raise DRFValidationError({'detail': 'This row is already live.'})
+        before = catalog_snapshot(row)
+        row.is_active = True
+        row.review_status = 'approved'
+        row.published_by = str(request.user.pk)
+        row.published_by_email = request.user.email or request.user.username or ''
+        row.published_at = timezone.now()
+        row.save(update_fields=[
+            'is_active', 'review_status', 'published_by', 'published_by_email',
+            'published_at', 'updated_at',
+        ])
+        log_catalog_edit(row, request.user, 'published', before, catalog_snapshot(row))
+        return Response(self.get_serializer(row).data)
+
+    @action(detail=True, methods=['post'])
+    def reject(self, request, pk=None):
+        """Send a filed row back: off the shelf, kept for the person who typed it."""
+        row = self.get_object()
+        self._require_lead(request.user)
+        before = catalog_snapshot(row)
+        row.is_active = False
+        row.review_status = 'rejected'
+        row.published_by = ''
+        row.published_at = None
+        row.save(update_fields=[
+            'is_active', 'review_status', 'published_by', 'published_at', 'updated_at',
+        ])
+        log_catalog_edit(row, request.user, 'rejected', before, catalog_snapshot(row))
+        return Response(self.get_serializer(row).data)
+
+    @action(detail=True, methods=['post'])
+    def restore(self, request, pk=None):
+        """Put back the state a ``retire`` replaced, while the undo window is open."""
+        row = self.get_object()
+        section_key = row.section.key if row.section else row.niche
+        retirement = row.edits.filter(action='retired').first()
+        if retirement is None:
+            raise DRFValidationError(
+                {'detail': 'This row was not switched off, so there is nothing to restore.'}
+            )
+        age = timezone.now() - retirement.created_at
+        if age > timedelta(days=CATALOG_UNDO_WINDOW_DAYS):
+            raise DRFValidationError({'detail': (
+                f'It has been {age.days} days — a row can only be restored within '
+                f'{CATALOG_UNDO_WINDOW_DAYS} days of being switched off.'
+            )})
+        if not is_lead(request.user):
+            if retirement.editor != str(request.user.pk):
+                raise PermissionDenied('Only the person who switched this off, or a lead, can put it back.')
+            if not can_write_section(request.user, section_key):
+                raise PermissionDenied('That vertical is not yours to change.')
+
+        before = catalog_snapshot(row)
+        saved = retirement.before or {}
+        row.is_active = bool(saved.get('is_active', True))
+        row.review_status = saved.get('review_status') or ('approved' if row.is_active else 'pending')
+        if saved.get('category_name'):
+            row.category_name = saved['category_name']
+        row.save(update_fields=['is_active', 'review_status', 'category_name', 'updated_at'])
+        log_catalog_edit(row, request.user, 'restored', before, catalog_snapshot(row))
+        return Response(self.get_serializer(row).data)
+
+    def _require_lead(self, user):
+        if not is_lead(user):
+            raise PermissionDenied('Publishing catalogue rows is lead work — this account curates only.')
+
+    def _require_not_own_row(self, row, user, verb):
+        """Separation of duties, unless the account is a superuser.
+
+        A lead who can approve their own typing is a single point of failure for
+        every shop that taps the row in, and the verticals are staffed in pairs for
+        exactly that reason.
+        """
+        if user.is_superuser or row.submitted_by != str(user.pk):
+            return
+        raise PermissionDenied(
+            f'A lead cannot {verb} their own submission — ask the other lead to review it.'
+        )
+
+    def _raise_if_capped(self):
+        left = writes_left_today(self.request.user)
+        if left == 0:
+            raise Throttled(
+                wait=seconds_to_daily_reset(self.request.user),
+                detail=(
+                    f'Daily catalogue limit reached ({CURATOR_DAILY_WRITE_CAP} rows filed or edited). '
+                    'Today’s rows stay pending for a lead to publish; the count resets at midnight.'
+                ),
+            )
+
+
+class CatalogSectionListView(APIView):
+    """``GET /api/v1/catalog/sections/`` — the work list the panel opens on.
+
+    Per vertical: how many rows are live, how many wait for a lead, and whether
+    this account may file there. The empty-and-unpublished numbers are the whole
+    point — a vertical with 200 rows and no publishes is a vocabulary problem, not
+    a headcount one, and this is where that becomes visible.
+    """
+
+    permission_classes = [IsAuthenticated, IsCatalogCurator]
+
+    def get(self, request):
+        user = request.user
+        writable = set(curator_section_keys(user))
+        visible = readable_section_keys(user)
+        rows = (
+            MasterProduct.objects.filter(is_active=True)
+            .values_list('section__key', flat=True)
+        )
+        live_by_key = Counter(key for key in rows if key)
+        out = []
+        for section in CatalogSection.objects.filter(is_active=True).order_by('sort_order', 'name'):
+            if user.is_superuser or section.key in visible:
+                pending = MasterProduct.objects.filter(
+                    Q(section__key=section.key) | Q(section__isnull=True, niche=section.key),
+                    review_status='pending',
+                ).count()
+                out.append({
+                    'key': section.key,
+                    'name': section.name,
+                    'nameSw': section.name_sw,
+                    'live': live_by_key.get(section.key, 0),
+                    'pending': pending,
+                    'canWrite': user.is_superuser or section.key in writable,
+                })
+        return Response({'sections': out})
+
+
+class CatalogCategoryListView(APIView):
+    """``GET|POST /api/v1/catalog/categories/?section=food`` — the allowed words.
+
+    A curator reads them (that is the dropdown); only a lead adds one, because a new
+    word is the one thing in this system that creates a shelf inside every merchant's
+    shop the moment a staff member taps a row in.
+    """
+
+    permission_classes = [IsAuthenticated, IsCatalogCurator]
+
+    def get(self, request):
+        key = (request.query_params.get('section') or '').strip()
+        if not key or not can_read_section(request.user, key):
+            raise PermissionDenied('That vertical is not one you can read.')
+        words = (
+            CatalogCategory.objects.filter(section__key=key, is_active=True)
+            .order_by('sort_order', 'name')
+        )
+        return Response({'categories': [
+            {
+                'id': str(word.pk),
+                'name': word.name,
+                'nameSw': word.name_sw,
+                'label': word.label(),
+                'rows': MasterProduct.objects.filter(
+                    section__key=key, category_name__iexact=word.name, is_active=True,
+                ).count(),
+            }
+            for word in words
+        ]})
+
+    def post(self, request):
+        if not is_lead(request.user):
+            raise PermissionDenied('Adding a catalogue word is lead work.')
+        key = str(request.data.get('section') or '').strip()
+        name = ' '.join(str(request.data.get('name') or '').split())
+        name_sw = ' '.join(str(request.data.get('nameSw', request.data.get('name_sw')) or '').split())
+        section = CatalogSection.objects.filter(key__iexact=key, is_active=True).first() if key else None
+        if section is None:
+            raise DRFValidationError({'section': 'Name the vertical the word belongs to.'})
+        if not name:
+            raise DRFValidationError({'name': 'A shelf needs a name.'})
+        if CatalogCategory.objects.filter(section=section, name__iexact=name).exists():
+            raise DRFValidationError({'name': f'"{name}" is already listed in {section.name}.'})
+        if not request.user.is_superuser and not can_write_section(request.user, section.key):
+            raise PermissionDenied('That vertical is not yours to change.')
+
+        word = CatalogCategory.objects.create(
+            section=section, name=name, name_sw=name_sw,
+            sort_order=(section.categories.count()), is_active=True,
+        )
+        return Response({
+            'id': str(word.pk), 'name': word.name, 'nameSw': word.name_sw,
+            'label': word.label(), 'rows': 0,
+        }, status=status.HTTP_201_CREATED)
+
+
+class CatalogEditListView(APIView):
+    """``GET /api/v1/catalog/edits/?days=7&user=&row=`` — the weekly review feed."""
+
+    permission_classes = [IsAuthenticated, IsCatalogLead]
+
+    def get(self, request):
+        days = request.query_params.get('days')
+        try:
+            window = max(1, min(90, int(days or 7)))
+        except ValueError:
+            raise DRFValidationError({'days': 'Use a whole number of days.'})
+        edits = CatalogEdit.objects.select_related('master_product__section').filter(
+            created_at__gte=timezone.now() - timedelta(days=window),
+        )
+        user_ref = first_param(request.query_params, 'user', 'editor')
+        if user_ref:
+            edits = edits.filter(Q(editor=user_ref) | Q(editor_email__iexact=user_ref))
+        row_ref = first_param(request.query_params, 'row', 'masterProductId')
+        if row_ref:
+            edits = edits.filter(master_product_id=row_ref)
+
+        keys = readable_section_keys(request.user)
+        rows = []
+        for edit in edits.order_by('-created_at')[:500]:
+            row = edit.master_product
+            key = row.section.key if row.section else row.niche
+            if not request.user.is_superuser and key not in keys:
+                continue
+            rows.append({
+                'id': str(edit.pk),
+                'action': edit.action,
+                'editor': edit.editor,
+                'editorEmail': edit.editor_email,
+                'createdAt': edit.created_at,
+                'masterProductId': str(row.pk),
+                'rowName': str(row),
+                'sectionKey': key,
+                'before': edit.before,
+                'after': edit.after,
+            })
+        return Response({'edits': rows})
 
 
 class CategoryViewSet(LegacyLookupMixin, ShopScopedQuerysetMixin, viewsets.ModelViewSet):

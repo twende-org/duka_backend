@@ -5,6 +5,82 @@ from django.core.exceptions import ValidationError
 from .models import Inventory, InventoryMovement, MasterProduct, Product, Branch, Category, InventorySerialItem
 
 
+def catalog_identity(brand, name) -> str:
+    """Brand and name folded to one spelling: "TECNO  spark 20" meets "Tecno Spark 20".
+
+    The duplicate scan, the curator form and the spreadsheet importer all answer
+    the same question — "is this row already in the catalogue?" — so they share one
+    rule. Two spellings of it is how a row passes one gate and fails the next.
+    """
+    return ' '.join(f'{brand or ""} {name or ""}'.lower().split())
+
+
+def catalog_name_clash(name, brand, exclude=None):
+    """An existing row that is this same product under another spelling.
+
+    Rejected rows do not clash — a lead who turned one down may file it again —
+    while pending rows do, so two typists cannot queue one product twice.
+    """
+    folded = catalog_identity(brand, name)
+    if not folded:
+        return None
+    # The exact-name lookup is only the prefilter (it keeps this off a full scan);
+    # the folded comparison below is what decides, so "Sunco  5L" and "sunco 5l"
+    # land on the same row whatever the database collation does with the spaces.
+    tidy = ' '.join(str(name).split())
+    rows = MasterProduct.objects.filter(name__iexact=tidy).exclude(review_status='rejected')
+    if exclude is not None and getattr(exclude, 'pk', None) is not None:
+        rows = rows.exclude(pk=exclude.pk)
+    return next((row for row in rows if catalog_identity(row.brand, row.name) == folded), None)
+
+
+def catalog_barcode_clash(barcode, exclude=None):
+    """The other row already carrying this code, if any. Blank codes never clash."""
+    code = str(barcode or '').strip()
+    if not code:
+        return None
+    rows = MasterProduct.objects.filter(barcode=code).exclude(review_status='rejected')
+    if exclude is not None and getattr(exclude, 'pk', None) is not None:
+        rows = rows.exclude(pk=exclude.pk)
+    return rows.first()
+
+
+#: What one catalogue change is recorded as, and what ``restore`` puts back.
+CATALOG_SNAPSHOT_FIELDS = (
+    'name', 'brand', 'category_name', 'niche', 'section', 'barcode', 'image_url',
+    'default_warranty', 'requires_imei', 'attributes', 'is_active', 'review_status',
+)
+
+
+def catalog_snapshot(row) -> dict:
+    """The row's curatable state, for the audit trail and for an undo."""
+    snap = {}
+    for field in CATALOG_SNAPSHOT_FIELDS:
+        value = getattr(row, field, None)
+        snap[field] = str(value.pk) if field == 'section' and value is not None else value
+    return snap
+
+
+def log_catalog_edit(row, user, action, before, after):
+    """One attributed row in the catalogue's own trail — written by the server only.
+
+    ``ActivityLog`` is browser-posted telemetry, so it could not carry this: the
+    person doing the typing would be the one reporting it. The editor is stored as
+    id plus email because the trail has to outlive the account, and a lead asking
+    "who filed this?" months later still gets an answer.
+    """
+    from .models import CatalogEdit
+
+    return CatalogEdit.objects.create(
+        master_product=row,
+        editor=str(getattr(user, 'pk', '') or ''),
+        editor_email=getattr(user, 'email', '') or getattr(user, 'username', '') or '',
+        action=action,
+        before=before or {},
+        after=after or {},
+    )
+
+
 def _import_decimal(value):
     """Coerce an Excel cell ('1,500', 1500, '1500.00') into a Decimal, or None."""
     if value is None or value == '':

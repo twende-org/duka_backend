@@ -376,6 +376,10 @@ REST_FRAMEWORK = {
         # solely where a view sets throttle_classes.
         'ai_anon': '30/minute',
         'ai_copy': '30/minute',
+        # Catalogue curation writes. The daily cap (apps.core.catalog_policy) is the
+        # real limit; this stops a stuck submit button or a scripted client from
+        # spending that whole budget in a minute.
+        'catalog_write': '40/minute',
     },
 }
 

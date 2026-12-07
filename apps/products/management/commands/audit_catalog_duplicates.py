@@ -14,11 +14,13 @@ from django.core.management.base import BaseCommand
 from django.db.models import Count, Q
 
 from apps.products.models import MasterProduct
+from apps.products.services import catalog_identity
 
 
 def _identity(row):
-    """Brand + name in one spelling, so "Tecno Spark 20" and "TECNO  spark 20" meet."""
-    return ' '.join(f'{row.brand} {row.name}'.lower().split())
+    # The curator form and the importer refuse on this same folding, so a row that
+    # scans clean here is a row they will accept.
+    return catalog_identity(row.brand, row.name)
 
 
 class Command(BaseCommand):

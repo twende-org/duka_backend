@@ -152,12 +152,66 @@ class MasterProduct(CoreModel):
     is_verified = models.BooleanField(default=True)
     is_active = models.BooleanField(default=True)
 
+    # Review state. ``is_active`` stays the merchant-facing gate — the picker's
+    # filter is not widened for a queue nobody has reviewed yet — so a row a
+    # curator files is simply saved inactive and a lead's publish flips it on.
+    # These columns say why a row is off, and who filed or turned it on.
+    REVIEW_CHOICES = (
+        ('pending', 'Pending review'),
+        ('approved', 'Approved'),
+        ('rejected', 'Rejected'),
+    )
+    review_status = models.CharField(max_length=12, choices=REVIEW_CHOICES, default='approved')
+    # Author and editor are stored as text, the way ``Announcement`` does it: the
+    # audit trail has to outlive the account that typed the row.
+    submitted_by = models.CharField(max_length=128, blank=True, default='')
+    submitted_by_email = models.CharField(max_length=255, blank=True, default='')
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    published_by = models.CharField(max_length=128, blank=True, default='')
+    published_by_email = models.CharField(max_length=255, blank=True, default='')
+    published_at = models.DateTimeField(null=True, blank=True)
+
     class Meta:
         ordering = ['name']
         verbose_name_plural = 'master products'
 
     def __str__(self):
         return f"{self.brand} {self.name}".strip()
+
+
+class CatalogEdit(CoreModel):
+    """One attributed change to a catalogue row, with what it replaced.
+
+    ``ActivityLog`` cannot serve here: that table is telemetry the browser posts,
+    so a curator's typing would be as trustworthy as their own client. This is
+    written only by the server, on the row's own write path, and it is what makes
+    non-negotiable #4 (every change attributable) and the undo window real —
+    ``restore/`` puts back the ``before`` snapshot rather than guessing.
+    """
+
+    ACTION_CHOICES = (
+        ('created', 'Created'),
+        ('edited', 'Edited'),
+        ('published', 'Published'),
+        ('rejected', 'Rejected'),
+        ('retired', 'Switched off'),
+        ('restored', 'Restored'),
+    )
+    master_product = models.ForeignKey(
+        MasterProduct, on_delete=models.CASCADE, related_name='edits',
+    )
+    editor = models.CharField(max_length=128, blank=True, default='')
+    editor_email = models.CharField(max_length=255, blank=True, default='')
+    action = models.CharField(max_length=12, choices=ACTION_CHOICES)
+    before = models.JSONField(default=dict, blank=True)
+    after = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        verbose_name_plural = 'catalogue edits'
+
+    def __str__(self):
+        return f'{self.action} {self.master_product_id} by {self.editor_email or self.editor}'
 
 
 class Product(CoreModel):

@@ -5,6 +5,8 @@ from apps.products.models import (
     B2BStockTransfer, B2BStockTransferItem, Category, CatalogCategory, CatalogSection,
     Inventory, InventoryMovement, Product, StockTransfer, MasterProduct, InventorySerialItem,
 )
+# pyrefly: ignore [missing-import]
+from apps.products.services import catalog_barcode_clash, catalog_name_clash
 
 
 @admin.register(CatalogSection)
@@ -67,6 +69,11 @@ class MasterProductAdminForm(forms.ModelForm):
     class Meta:
         model = MasterProduct
         fields = '__all__'
+        # The review queue's own columns: a form that could set them would let an
+        # admin page publish a row without writing who did it. A row filed here
+        # still takes the model's ``approved`` default, exactly as before.
+        exclude = ('review_status', 'submitted_by', 'submitted_by_email', 'submitted_at',
+                   'published_by', 'published_by_email', 'published_at')
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -111,6 +118,25 @@ class MasterProductAdminForm(forms.ModelForm):
         cleaned['category_name'] = category.name
         cleaned['section'] = category.section
         cleaned['niche'] = category.section.key
+
+        # Tidy on the way in, the same way the curator API does: a row stored as
+        # "Sunco  5L" is the one case the exact-name prefilter below can miss, and
+        # collapsing the spaces here means it cannot be filed twice later.
+        for field in ('name', 'brand'):
+            if cleaned.get(field):
+                cleaned[field] = ' '.join(str(cleaned[field]).split())
+
+        name = (cleaned.get('name') or '').strip()
+        if name:
+            clash = catalog_name_clash(name, cleaned.get('brand') or '', exclude=self.instance)
+            if clash is not None:
+                self.add_error('name', (
+                    f'"{str(clash).strip()}" is already in the catalogue as {clash.review_status}. '
+                    'Edit that row instead of adding a second one.'
+                ))
+        other = catalog_barcode_clash(cleaned.get('barcode'), exclude=self.instance)
+        if other is not None:
+            self.add_error('barcode', f'That code is already filed under "{str(other).strip()}".')
         return cleaned
 
 
@@ -118,18 +144,23 @@ class MasterProductAdminForm(forms.ModelForm):
 class MasterProductAdmin(admin.ModelAdmin):
     """Platform catalogue curation — the only merchant-neutral data in the app.
 
-    Phase 1 has no merchant-facing write path for these rows, so this is where
-    the catalogue gets built and corrected; ``is_active`` is the kill switch the
-    picker respects.
+    ``is_active`` stays the kill switch the picker respects, and an admin row is
+    filed ``approved`` like every row typed here before the review queue existed.
+    The review and attribution columns are read-only on purpose: publishing is the
+    curation API's decision, where it writes a ``CatalogEdit`` naming who did it.
+    Django's own admin log covers an edit made here.
     """
 
     form = MasterProductAdminForm
     list_display = ('name', 'brand', 'category_name', 'section', 'niche', 'barcode',
-                    'requires_imei', 'is_verified', 'is_active', 'created_at')
-    list_filter = ('section', 'niche', 'category_name', 'requires_imei', 'is_verified', 'is_active')
+                    'requires_imei', 'is_verified', 'review_status', 'is_active', 'created_at')
+    list_filter = ('section', 'niche', 'category_name', 'requires_imei', 'is_verified',
+                   'is_active', 'review_status')
     search_fields = ('name', 'brand', 'barcode', 'category_name')
     list_select_related = ('section',)
-    readonly_fields = ('created_at', 'updated_at')
+    readonly_fields = ('created_at', 'updated_at', 'review_status', 'submitted_by',
+                       'submitted_by_email', 'submitted_at', 'published_by',
+                       'published_by_email', 'published_at')
     ordering = ('name',)
 
 

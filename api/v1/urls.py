@@ -8,6 +8,8 @@ from api.v1.views.products import (
     ProductViewSet, CategoryViewSet, MerchantCategoryViewSet,
     InventoryViewSet, InventoryMovementViewSet, StockTransferViewSet,
     MasterProductSearchView, MasterProductFacetsView,
+    CatalogMasterProductViewSet, CatalogSectionListView,
+    CatalogCategoryListView, CatalogEditListView,
 )
 from api.v1.views.transfers import B2BStockTransferViewSet
 from api.v1.views.sales import SalesViewSet, OrderViewSet
@@ -119,6 +121,11 @@ router.register(r'wishlist', WishlistViewSet, basename='wishlist')
 router.register(r'addresses', AddressViewSet, basename='address')
 # Social post/reply outcome log (read-only).
 router.register(r'social-logs', SocialLogViewSet, basename='social-log')
+# Catalogue curation (Phase 3): the typing team's own surface, registered under
+# 'catalog/' so it can never be reached by a shop-scoped route and so a merchant
+# token has nothing here to widen. Multi-segment prefix, like 'purchases/orders'.
+router.register(r'catalog/master-products', CatalogMasterProductViewSet,
+                basename='catalog-master-product')
 
 urlpatterns = [
     # Cross-shop storefront search (legacy browser-side discoveryService +
@@ -223,5 +230,10 @@ urlpatterns = [
     # Monthly AI photo allowance per shop. Standalone path BEFORE the router
     # include: the inventory/intake detail pattern would swallow 'quota' as a pk.
     path('inventory/intake/quota/', IntakeQuotaView.as_view(), name='intake-quota'),
+    # Curation panel reads: the work list per vertical, the allowed words inside one
+    # vertical (a lead may add one), and the edit feed for the weekly review.
+    path('catalog/sections/', CatalogSectionListView.as_view(), name='catalog-sections'),
+    path('catalog/categories/', CatalogCategoryListView.as_view(), name='catalog-categories'),
+    path('catalog/edits/', CatalogEditListView.as_view(), name='catalog-edits'),
     path('', include(router.urls)),
 ]

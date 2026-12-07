@@ -6,7 +6,7 @@ either a Django UUID or a Firestore id, and the API resolves both.
 """
 import uuid
 
-from django.core.exceptions import FieldError
+from django.core.exceptions import FieldDoesNotExist, FieldError
 from django.http import Http404
 from rest_framework import serializers
 
@@ -27,7 +27,9 @@ def has_legacy_id(model) -> bool:
     """
     try:
         model._meta.get_field('legacy_id')
-    except FieldError:
+    except (FieldError, FieldDoesNotExist):
+        # ``FieldDoesNotExist`` is not a ``FieldError`` subclass, and it is what
+        # ``get_field`` actually raises for a table created after Firestore.
         return False
     return True
 

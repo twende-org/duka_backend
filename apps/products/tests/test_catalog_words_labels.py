@@ -141,3 +141,32 @@ class CuratorWordLabelTests(TestCase):
             for value, label in group
         }
         self.assertEqual(options[str(smartphones.pk)], 'Simu Janja (Smartphones)')
+
+
+class LegacyIdLookupOnCatalogueTablesTests(TestCase):
+    """A table with no Firestore column must answer "no such row", not crash.
+
+    ``resolve_legacy_pk`` is only reached with a non-UUID value, so the gap stayed
+    hidden until a catalogue route took an id from a URL: those tables were created
+    after the Firestore import and carry no ``legacy_id`` at all, and Django's
+    ``FieldDoesNotExist`` is not the ``FieldError`` the guard was catching.
+    """
+
+    def test_a_table_without_firestore_ids_reports_no_column(self):
+        from apps.core.legacy import has_legacy_id
+
+        self.assertFalse(has_legacy_id(CatalogCategory))
+
+    def test_a_non_uuid_word_reference_resolves_to_nothing(self):
+        from apps.core.legacy import resolve_legacy_pk
+
+        food = CatalogSection.objects.get(key='food')
+        CatalogCategory.objects.create(section=food, name='Coconut Slabs')
+        self.assertIsNone(resolve_legacy_pk(CatalogCategory, 'not-a-word'))
+
+    def test_a_real_uuid_still_round_trips(self):
+        from apps.core.legacy import resolve_legacy_pk
+
+        food = CatalogSection.objects.get(key='food')
+        word = CatalogCategory.objects.create(section=food, name='Coconut Slabs')
+        self.assertEqual(resolve_legacy_pk(CatalogCategory, str(word.pk)), str(word.pk))

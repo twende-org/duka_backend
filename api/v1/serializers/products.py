@@ -355,6 +355,10 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
     """
 
     category = serializers.UUIDField(required=False, allow_null=True)
+    # The word's own id, so the edit dialog can preselect it: ``category`` above is
+    # write-only in practice (the model has no such attribute, so it reads back
+    # null), and a form that cannot show the current pick looks like data loss.
+    categoryId = serializers.SerializerMethodField()
     categoryName = serializers.CharField(source='category_name', read_only=True)
     categorySw = serializers.SerializerMethodField()
     sectionKey = serializers.SerializerMethodField()
@@ -365,6 +369,9 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
     isActive = serializers.BooleanField(source='is_active', read_only=True)
     reviewStatus = serializers.CharField(source='review_status', read_only=True)
     submittedByEmail = serializers.CharField(source='submitted_by_email', read_only=True)
+    # The id, not only the address: "you cannot approve your own typing" is decided on
+    # ``submitted_by``, and an account with no email must still see that rule applied.
+    submittedBy = serializers.CharField(source='submitted_by', read_only=True)
     submittedAt = serializers.DateTimeField(source='submitted_at', read_only=True)
     publishedByEmail = serializers.CharField(source='published_by_email', read_only=True)
     publishedAt = serializers.DateTimeField(source='published_at', read_only=True)
@@ -374,28 +381,49 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
     class Meta:
         model = MasterProduct
         fields = (
-            'id', 'name', 'brand', 'category', 'categoryName', 'categorySw', 'section',
+            'id', 'name', 'brand', 'category', 'categoryId', 'categoryName', 'categorySw', 'section',
             'sectionKey', 'niche', 'barcode', 'imageUrl', 'defaultWarranty', 'requiresImei',
-            'attributes', 'isVerified', 'isActive', 'reviewStatus', 'submittedByEmail',
+            'attributes', 'isVerified', 'isActive', 'reviewStatus', 'submittedByEmail', 'submittedBy',
             'submittedAt', 'publishedByEmail', 'publishedAt', 'createdAt', 'updatedAt',
         )
         read_only_fields = ('id', 'section', 'niche', 'is_verified', 'is_active', 'review_status')
 
+    def get_categoryId(self, obj):
+        listed = self._listed(obj)
+        return str(listed['pk']) if listed else ''
+
     def get_categorySw(self, obj):
         listed = self._listed(obj)
-        return listed.name_sw if listed else ''
+        return listed['name_sw'] if listed else ''
 
     def get_sectionKey(self, obj):
         return obj.section.key if obj.section else obj.niche
 
+    def _words(self):
+        """Every listed word, indexed once per response instead of once per row.
+
+        A 50-row page would otherwise run a query for each row's label, and the
+        whole list is a hundred-odd rows that the section dropdown loads anyway.
+        """
+        if getattr(self, '_word_index', None) is None:
+            by_section, by_key = {}, {}
+            rows = CatalogCategory.objects.filter(is_active=True).values(
+                'pk', 'name', 'name_sw', 'section_id', 'section__key')
+            for row in rows:
+                name = row['name'].strip().lower()
+                by_section[(row['section_id'], name)] = row
+                by_key.setdefault((row['section__key'], name), row)
+            self._word_index = (by_section, by_key)
+        return self._word_index
+
     def _listed(self, obj):
         if not obj.category_name:
             return None
-        return CatalogCategory.objects.filter(
-            section_id=obj.section_id, name__iexact=obj.category_name,
-        ).first() if obj.section_id else CatalogCategory.objects.filter(
-            section__key=obj.niche, name__iexact=obj.category_name,
-        ).first()
+        by_section, by_key = self._words()
+        name = obj.category_name.strip().lower()
+        if obj.section_id:
+            return by_section.get((obj.section_id, name)) or by_key.get((obj.niche, name))
+        return by_key.get((obj.niche, name))
 
     def validate_name(self, value):
         name = ' '.join(str(value or '').split())

@@ -441,11 +441,16 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
         ``Product.master_product`` is ``SET_NULL``, so a hard delete silently
         unlinks every shop that carries the row — their provenance, their future
         restocks from the catalogue, gone. A lead can undo this from the audit row.
+
+        The approval decision is left alone. ``review_status`` records what a lead
+        judged the typing, ``is_active`` records whether merchants can see it, and
+        conflating them made a curator's own "switch off" read on the panel as
+        though a lead had rejected their work — and dropped the row out of the
+        duplicate guard, so the same product could be filed a second time.
         """
         before = catalog_snapshot(instance)
         instance.is_active = False
-        instance.review_status = 'rejected'
-        instance.save(update_fields=['is_active', 'review_status', 'updated_at'])
+        instance.save(update_fields=['is_active', 'updated_at'])
         log_catalog_edit(instance, self.request.user, 'retired', before, catalog_snapshot(instance))
 
     @action(detail=True, methods=['post'])

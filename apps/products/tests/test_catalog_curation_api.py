@@ -110,6 +110,8 @@ class FilingRowsTests(CurationApiTests):
         self.assertFalse(row.is_active)
         self.assertEqual(row.submitted_by, str(self.typist.pk))
         self.assertEqual(row.submitted_by_email, 'typist@example.com')
+        # The panel disables "make live" from this value, so it must be in the body.
+        self.assertEqual(response.data['submittedBy'], str(self.typist.pk))
         self.assertEqual(row.category_name, 'Cooking Oil')
         self.assertEqual(row.niche, 'food')
 
@@ -196,6 +198,44 @@ class FilingRowsTests(CurationApiTests):
         self.assertEqual(MasterProduct.objects.get(pk=created.data['id']).name, 'Sunco 5L')
 
 
+    def test_a_row_comes_back_with_its_word_id_so_the_form_can_prefill(self):
+        # ``category`` itself is write-only: the model has no such attribute, so a
+        # response that echoed the pick as null would open the edit dialog with no
+        # category chosen and invite a second filing of the same row.
+        created = self.create(self.as_typist)
+        self.assertEqual(created.data['categoryId'], str(self.oil.pk))
+        again = self.as_typist.get(f"/api/v1/catalog/master-products/{created.data['id']}/").data
+        self.assertEqual(again['categoryId'], str(self.oil.pk))
+        self.assertEqual(again['categoryName'], 'Cooking Oil')
+        self.assertEqual(again['categorySw'], 'Mafuta ya Kupikia')
+        self.assertEqual(again['sectionKey'], 'food')
+
+    def test_word_labels_do_not_cost_a_query_per_row_on_the_page(self):
+        # A 50-row table that resolved each row's Swahili label one at a time is 50
+        # queries per keystroke of search; the index is built once per response.
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        def fill(first, last):
+            for index in range(first, last):
+                catalog(f'Sunco Variant {index}', brand='Sunco', niche='food',
+                        category='Cooking Oil', section=self.food)
+
+        def measure():
+            with CaptureQueriesContext(connection) as captured:
+                response = self.as_typist.get('/api/v1/catalog/master-products/')
+            return len(captured.captured_queries), response.data['count']
+
+        fill(0, 4)
+        small_queries, small_count = measure()
+        self.assertEqual(small_count, 4)
+
+        fill(4, 24)
+        big_queries, big_count = measure()
+        self.assertEqual(big_count, 24)
+        self.assertLessEqual(big_queries, small_queries + 2)
+
+
 class ReviewTests(CurationApiTests):
     def setUp(self):
         super().setUp()
@@ -254,9 +294,18 @@ class ReviewTests(CurationApiTests):
         self.assertEqual(response.status_code, 204)
         row = MasterProduct.objects.get(pk=self.created)
         self.assertFalse(row.is_active)
-        self.assertEqual(row.review_status, 'rejected')
+        # Switching off is the curator's act, not a lead's judgement: the approval
+        # decision survives, so the panel never reads "rejected" to the typist.
+        self.assertEqual(row.review_status, 'approved')
         product.refresh_from_db()
         self.assertEqual(str(product.master_product_id), str(self.created))
+
+    def test_a_switched_off_row_still_blocks_the_same_product_being_filed_twice(self):
+        self.as_lead.post(f'{self.url}publish/')
+        self.as_typist.delete(self.url)
+        response = self.create(self.as_typist, name='Sunco 5L')
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('already in the catalogue', str(response.data['name']))
 
     def test_a_switched_off_row_can_be_restored_from_the_audit_snapshot(self):
         self.as_lead.post(f'{self.url}publish/')

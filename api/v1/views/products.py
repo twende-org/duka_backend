@@ -6,7 +6,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, Throttled
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
-from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.throttling import ScopedRateThrottle, UserRateThrottle
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from django.core.exceptions import ValidationError
@@ -42,6 +42,13 @@ from apps.shops.permissions import ShopScopedQuerysetMixin, assert_shop_access, 
 from apps.core.legacy import LegacyLookupMixin, filter_by_ref, resolve_legacy_pk
 from apps.core.pagination import StandardPagination
 from apps.core.utils import first_param
+# pyrefly: ignore [missing-import]
+from apps.core.assistant import AssistantError, extract_catalog_products
+# pyrefly: ignore [missing-import]
+from apps.products.catalog_ai import (
+    offered_words, prompt_words, shape_drafts, unit_tracked,
+)
+from apps.products.catalog_fields import MAX_FIELDS_PER_WORD, fields_of, normalize_fields
 
 LOW_STOCK_TRUTHY = {'1', 'true', 'yes'}
 CATALOG_PAGE_SIZE = 24
@@ -342,12 +349,6 @@ class MasterProductFacetsView(APIView):
         ))
 
 
-        niche = (first_param(params, 'niche') or '').strip() or None
-        return Response(catalog_facets(
-            shop=shop, niche=niche, niches=niches or None,
-        ))
-
-
 class CatalogMasterProductViewSet(viewsets.ModelViewSet):
     """``/api/v1/catalog/master-products/`` — the curation surface for a typing team.
 
@@ -589,6 +590,40 @@ class CatalogSectionListView(APIView):
         return Response({'sections': out})
 
 
+def _raise_if_too_many_fields(raw, fields):
+    """Say so when a lead's details list was cut, instead of shrinking it silently.
+
+    A form that keeps sixteen of the forty boxes someone typed, with no message, teaches
+    them that nothing they write down is trusted.
+    """
+    if isinstance(raw, list) and len(raw) > MAX_FIELDS_PER_WORD and len(fields) < len(raw):
+        raise DRFValidationError({'fields': (
+            f'A shelf can ask for at most {MAX_FIELDS_PER_WORD} details — {len(raw)} were '
+            'sent. Merge the ones that mean the same thing and send the rest.'
+        )})
+
+
+def _catalog_word_payload(word) -> dict:
+    """One shelf word as the desk needs it: its labels, its rows, its details.
+
+    ``fields`` is always the list that applies, resolved from the word when a lead has
+    configured it and from the vertical's default otherwise — so the form can render
+    the boxes without knowing which of the two it came from, and ``ownFields`` is only
+    ever used to offer "reset to the vertical's default".
+    """
+    return {
+        'id': str(word.pk),
+        'name': word.name,
+        'nameSw': word.name_sw,
+        'label': word.label(),
+        'fields': fields_of(word),
+        'ownFields': bool(word.fields),
+        'rows': MasterProduct.objects.filter(
+            section__key=word.section.key, category_name__iexact=word.name, is_active=True,
+        ).count(),
+    }
+
+
 class CatalogCategoryListView(APIView):
     """``GET|POST /api/v1/catalog/categories/?section=food`` — the allowed words.
 
@@ -605,20 +640,9 @@ class CatalogCategoryListView(APIView):
             raise PermissionDenied('That vertical is not one you can read.')
         words = (
             CatalogCategory.objects.filter(section__key=key, is_active=True)
-            .order_by('sort_order', 'name')
+            .select_related('section').order_by('sort_order', 'name')
         )
-        return Response({'categories': [
-            {
-                'id': str(word.pk),
-                'name': word.name,
-                'nameSw': word.name_sw,
-                'label': word.label(),
-                'rows': MasterProduct.objects.filter(
-                    section__key=key, category_name__iexact=word.name, is_active=True,
-                ).count(),
-            }
-            for word in words
-        ]})
+        return Response({'categories': [_catalog_word_payload(word) for word in words]})
 
     def post(self, request):
         if not is_lead(request.user):
@@ -635,15 +659,131 @@ class CatalogCategoryListView(APIView):
             raise DRFValidationError({'name': f'"{name}" is already listed in {section.name}.'})
         if not request.user.is_superuser and not can_write_section(request.user, section.key):
             raise PermissionDenied('That vertical is not yours to change.')
+        raw_fields = request.data.get('fields')
+        fields = normalize_fields(raw_fields) if raw_fields is not None else []
+        _raise_if_too_many_fields(raw_fields, fields)
 
         word = CatalogCategory.objects.create(
-            section=section, name=name, name_sw=name_sw,
+            section=section, name=name, name_sw=name_sw, fields=fields,
             sort_order=(section.categories.count()), is_active=True,
         )
+        return Response(_catalog_word_payload(word), status=status.HTTP_201_CREATED)
+
+
+class CatalogCategoryDetailView(APIView):
+    """``PATCH /api/v1/catalog/categories/<id>/`` — a lead retunes one shelf.
+
+    The labels and the detail list, nothing else: a word's name is what lands in every
+    shop's own category row, so renaming it is not a small edit and stays out of this
+    route. Sending ``fields: []`` means "fall back to what the vertical asks", which is
+    how a lead undoes an over-specified list without deleting the word.
+    """
+
+    permission_classes = [IsAuthenticated, IsCatalogCurator]
+
+    def patch(self, request, pk=None):
+        if not is_lead(request.user):
+            raise PermissionDenied('Deciding what a shelf asks for is lead work.')
+        word_id = resolve_legacy_pk(CatalogCategory, pk) if pk else None
+        word = CatalogCategory.objects.select_related('section').filter(
+            pk=word_id,
+        ).first() if word_id else None
+        if word is None:
+            raise DRFValidationError({'id': 'No catalogue word with that id.'})
+        if not request.user.is_superuser and not can_write_section(request.user, word.section.key):
+            raise PermissionDenied('That vertical is not yours to change.')
+
+        update = []
+        if 'nameSw' in request.data or 'name_sw' in request.data:
+            word.name_sw = ' '.join(str(
+                request.data.get('nameSw', request.data.get('name_sw')) or '').split())[:100]
+            update.append('name_sw')
+        if 'fields' in request.data:
+            raw = request.data.get('fields')
+            fields = normalize_fields(raw)
+            _raise_if_too_many_fields(raw, fields)
+            word.fields = fields
+            update.append('fields')
+        if not update:
+            raise DRFValidationError({'fields': 'Send the details list, the Swahili label, or both.'})
+        word.save(update_fields=update + ['updated_at'])
+        return Response(_catalog_word_payload(word))
+
+
+#: A compressed capture is a few hundred KB of base64; this stays under Django's own
+#: 2.5 MB request-body limit so an oversized photo is refused with a sentence the typist
+#: can act on, not the framework's bare 400.
+MAX_DRAFT_IMAGE_CHARS = 2_000_000
+
+
+class CatalogAiThrottle(UserRateThrottle):
+    """Per-account ceiling on catalogue vision calls (scope ``catalog_ai``).
+
+    The merchant scan endpoints are unthrottled because a shop owner photographs a few
+    products a day. A typing team works a carton at a time, and every photo is a paid
+    upstream call, so the photo path gets its own rate: this stops a stuck camera button
+    from spending a month of budget in an hour, while the rows themselves stay under
+    ``CURATOR_DAILY_WRITE_CAP``.
+    """
+
+    scope = 'catalog_ai'
+
+
+class CatalogAiDraftView(APIView):
+    """``POST /api/v1/catalog/ai-draft/`` -> ``{"drafts": [...], "words": [...]}``.
+
+    Body: ``{image, section?}`` — ``image`` is the compressed data URL the camera capture
+    produced, ``section`` narrows the photo to one vertical the caller may file into.
+
+    This is the merchant camera scan pointed at the shared catalogue: the prompt carries
+    the caller's own shelf words and the details each word asks for, and the answer comes
+    back as drafts with the category already placed on a listed word, the fields filled,
+    and a warning where the catalogue already holds that product.
+
+    Deliberately read-only. No row is written and no daily cap is spent, so a bad photo
+    costs nothing but the typist's glance — and the only way a model's guess reaches a
+    merchant is through the same pending-review path a typed row takes.
+    """
+
+    permission_classes = [IsAuthenticated, IsCatalogCurator]
+    throttle_classes = [CatalogAiThrottle]
+
+    def post(self, request):
+        data = request.data or {}
+        image = first_param(data, 'image')
+        if not isinstance(image, str) or not image.strip():
+            raise DRFValidationError({'image': 'Send the photo as a data URL.'})
+        # The camera path compresses before it posts, so a body this big is a raw phone
+        # photo. The ceiling has to stay under Django's own 2.5 MB request limit: past
+        # that the framework answers with a bare 400 and the typist never learns which
+        # of the two problems they have.
+        if len(image) > MAX_DRAFT_IMAGE_CHARS:
+            raise DRFValidationError({'image': 'That photo is too large — capture it again.'})
+        section = str(first_param(data, 'section') or '').strip()
+        if section and not can_write_section(request.user, section):
+            raise PermissionDenied('That vertical is not yours to file into.')
+
+        words = offered_words(request.user, section)
+        if not words:
+            raise DRFValidationError({'section': (
+                'No category words are listed for your verticals yet, so there is nothing '
+                'for a photo to be filed under. Ask a catalogue lead to list the words first.'
+            )})
+        try:
+            answers = extract_catalog_products(image, prompt_words(words))
+        except AssistantError as exc:
+            return Response({'detail': str(exc)}, status=exc.status_code)
+
+        drafts = shape_drafts(answers, words, section)
+        for draft in drafts:
+            draft['requiresImei'] = unit_tracked(draft['sectionKey'], draft['categoryName'])
         return Response({
-            'id': str(word.pk), 'name': word.name, 'nameSw': word.name_sw,
-            'label': word.label(), 'rows': 0,
-        }, status=status.HTTP_201_CREATED)
+            'drafts': drafts,
+            # Echoed so the desk can offer the same picks the photo was matched against,
+            # including a word a typist has to choose by hand when the model left it out.
+            'words': words,
+            'readNothing': not drafts,
+        })
 
 
 class CatalogEditListView(APIView):

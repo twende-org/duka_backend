@@ -338,6 +338,11 @@ class MasterProductSerializer(serializers.ModelSerializer):
         )
 
 
+#: How many details one catalogue row may carry. A word asks for a handful; the rest is
+#: the leftovers a photo had on it. Past this, the merchant's own form inherits a wall.
+MAX_ATTR_KEYS = 24
+
+
 class MasterProductCuratorSerializer(serializers.ModelSerializer):
     """A catalogue row as the curation tab reads and files it.
 
@@ -424,6 +429,35 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
         if obj.section_id:
             return by_section.get((obj.section_id, name)) or by_key.get((obj.niche, name))
         return by_key.get((obj.niche, name))
+
+    def validate_attributes(self, value):
+        """Keep one row's details usable by the thousand shops that will inherit them.
+
+        ``attributes`` is copied verbatim onto a merchant's own product row when they tap
+        the catalogue row in, so a key typed as "Internal Storage" here becomes the name
+        of that fact everywhere. Bounded, blank-free, scalar-only — and an empty value is
+        dropped rather than stored, because ``{"ram": ""}`` reads as a real answer later.
+        """
+        if value in (None, ''):
+            return {}
+        if not isinstance(value, dict):
+            raise serializers.ValidationError('Send the details as key and value pairs.')
+        out = {}
+        for key, raw in value.items():
+            if not isinstance(key, str):
+                continue
+            name = ' '.join(key.split())[:40]
+            if not name or isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+                continue
+            text = ' '.join(str(raw).split())[:200]
+            if not text:
+                continue
+            if name.lower() in {held.lower() for held in out}:
+                continue
+            out[name] = text
+            if len(out) >= MAX_ATTR_KEYS:
+                break
+        return out
 
     def validate_name(self, value):
         name = ' '.join(str(value or '').split())

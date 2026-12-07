@@ -99,6 +99,14 @@ class CatalogCategory(CoreModel):
     # so it stays the wizard's wording; the label lives here rather than in a
     # client-side table so a new vertical needs no app release to be named.
     name_sw = models.CharField(max_length=100, blank=True)
+    # The details this kind of product needs: [{"key": "storage", "sw": "Hifadhi",
+    # "en": "Storage", "required": true}, ...]. A phone and a bottle of oil are both
+    # "products" but the questions worth asking are nothing alike, and the master row
+    # holds one free-form ``attributes`` blob with no schema behind it — so the word
+    # is the only place that can say what belongs in it. Empty means the vertical's
+    # own default list applies (see ``apps.products.catalog_fields``); a lead edits it
+    # on the desk, never in the database.
+    fields = models.JSONField(default=list, blank=True)
     is_active = models.BooleanField(default=True)
     sort_order = models.IntegerField(default=0)
 

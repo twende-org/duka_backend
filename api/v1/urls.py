@@ -9,7 +9,8 @@ from api.v1.views.products import (
     InventoryViewSet, InventoryMovementViewSet, StockTransferViewSet,
     MasterProductSearchView, MasterProductFacetsView,
     CatalogMasterProductViewSet, CatalogSectionListView,
-    CatalogCategoryListView, CatalogEditListView,
+    CatalogCategoryListView, CatalogCategoryDetailView, CatalogEditListView,
+    CatalogAiDraftView,
 )
 from api.v1.views.transfers import B2BStockTransferViewSet
 from api.v1.views.sales import SalesViewSet, OrderViewSet
@@ -234,6 +235,11 @@ urlpatterns = [
     # vertical (a lead may add one), and the edit feed for the weekly review.
     path('catalog/sections/', CatalogSectionListView.as_view(), name='catalog-sections'),
     path('catalog/categories/', CatalogCategoryListView.as_view(), name='catalog-categories'),
+    path('catalog/categories/<str:pk>/', CatalogCategoryDetailView.as_view(),
+         name='catalog-category-detail'),
+    # A photo arrives here as drafts to review, never as rows: filing stays the curator's
+    # own act, so the cap, the audit trail and the author-cannot-approve rule still apply.
+    path('catalog/ai-draft/', CatalogAiDraftView.as_view(), name='catalog-ai-draft'),
     path('catalog/edits/', CatalogEditListView.as_view(), name='catalog-edits'),
     path('', include(router.urls)),
 ]

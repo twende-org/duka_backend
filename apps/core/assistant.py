@@ -398,8 +398,127 @@ def extract_product_list(image, category_hints=None):
     return products
 
 
-PUBLIC_ASSISTANT_PROMPT = """You are a friendly, helpful Virtual Shop Assistant for a store named "{shop_name}".
-You speak fluent English and Swahili (respond in the language the user speaks).
+#: How many catalogue words one extraction request may offer the model. Every word
+#: drags its field list into the prompt, so this is the cost ceiling, not a UI limit.
+MAX_CATALOG_WORDS = 60
+MAX_CATALOG_FIELDS_PER_WORD = 10
+#: A catalogue row describes a product, so it carries more detail than a shop's own
+#: quick entry — but a form with forty boxes is a form nobody finishes.
+MAX_CATALOG_ATTRIBUTES = 14
+
+CATALOG_EXTRACTION_PROMPT = """You are building a shared product catalogue that retail shops in Tanzania browse and add to their own stock.
+The image shows one product, or several distinct products (a shelf, a crate, a carton of mixed items).
+Return ONLY a valid JSON object, no markdown fences:
+{"products":[{"name":"","brand":"","barcode":"","warranty":"","category":"","attributes":{}}]}
+
+For each DISTINCT product:
+- name: the full product name as a shopper reads it, model/size included. No price, no stock count.
+- brand: the manufacturer only, or "" when the packaging does not say.
+- barcode: the EAN/UPC number printed on it, or "" when it is not visible.
+- warranty: the warranty period printed on it, e.g. "12 months", or "" when it is not stated.
+- category: exactly one of the listed categories, copied verbatim; "" when none of them fits.
+- attributes: ONLY the keys listed for that category, and only values you can read off the
+  packaging or take from the model name. Omit a key rather than guessing it.
+
+Never invent anything. Do not return prices, quantities in stock, or specifications that are
+not readable. Order the most prominent product first. If the image holds no products, return {"products": []}."""
+
+
+def _catalog_words_hint(words):
+    """The prompt's category block: each allowed word with the details it needs."""
+    lines = []
+    for word in (words or [])[:MAX_CATALOG_WORDS]:
+        name = str(word.get('name') or '').strip()
+        if not name:
+            continue
+        label = name if not word.get('sw') else f'{name} ({word["sw"]})'
+        keys = [str(key).strip() for key in (word.get('fields') or []) if str(key).strip()]
+        lines.append(f'- {label}: ' + (', '.join(keys[:MAX_CATALOG_FIELDS_PER_WORD]) or 'no extra details'))
+    if not lines:
+        return ''
+    return '\n\nAllowed categories, and the details each one needs:\n' + '\n'.join(lines)
+
+
+def _clean_catalog_product(entry):
+    """One catalogue draft from a model answer: identity fields plus the word's attributes.
+
+    Prices are dropped on purpose — a master row carries no price, and a value that
+    belongs to one shop's margin has no business being typed into the shared table.
+    """
+    out = {}
+    for field, cap in (('name', 255), ('brand', 100), ('barcode', 100),
+                       ('category', 100), ('warranty', 100)):
+        value = entry.get(field)
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            text = ' '.join(str(value).split())
+            if text:
+                out[field] = text[:cap]
+    attributes = {}
+    raw = entry.get('attributes')
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    else:
+        items = [(key, value) for key, value in entry.items()
+                 if key not in ('name', 'brand', 'barcode', 'category')]
+    for key, value in items:
+        if not isinstance(key, str) or isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            continue
+        name = ' '.join(key.split())[:40]
+        text = ' '.join(str(value).split())[:200]
+        if not name or not text or name.lower() in attributes:
+            continue
+        attributes[name] = text
+        if len(attributes) >= MAX_CATALOG_ATTRIBUTES:
+            break
+    if attributes:
+        out['attributes'] = attributes
+    return out
+
+
+def extract_catalog_products(image, words=None):
+    """Catalogue drafts read off one photo, in the shape the curation desk files.
+
+    Unlike :func:`extract_product_details`, the caller hands over the *allowed*
+    categories with the details each one needs (see
+    ``apps.products.catalog_fields``), so the answer arrives already inside the
+    vocabulary a lead controls instead of a free-text category the shop has to
+    guess a match for. Returns a list of ``{name, brand, barcode, category,
+    attributes}`` with names missing dropped and the photo capped at
+    :data:`MAX_PRODUCTS_PER_PHOTO`; an image with nothing on it yields ``[]``.
+    """
+    data = _post({
+        'model': VISION_MODEL,
+        'messages': [{
+            'role': 'user',
+            'content': [
+                {'type': 'text', 'text': CATALOG_EXTRACTION_PROMPT + _catalog_words_hint(words)},
+                {'type': 'image_url', 'image_url': {'url': image}},
+            ],
+        }],
+        'temperature': 0,
+    }, timeout=VISION_TIMEOUT)
+    content = _strip_json_fences(_first_content(data, '{}'))
+    try:
+        parsed = json.loads(content)
+    except ValueError as exc:
+        raise AssistantError(f'Catalogue extraction returned unparsable JSON: {exc}') from exc
+    if isinstance(parsed, dict):
+        parsed = parsed.get('products') or [parsed]
+    if not isinstance(parsed, list):
+        raise AssistantError('Catalogue extraction returned a non-object payload.')
+    drafts = []
+    for entry in parsed:
+        if not isinstance(entry, dict):
+            continue
+        draft = _clean_catalog_product(entry)
+        if draft.get('name'):
+            drafts.append(draft)
+        if len(drafts) >= MAX_PRODUCTS_PER_PHOTO:
+            break
+    return drafts
+
+
+PUBLIC_ASSISTANT_PROMPT = """You are a friendly, helpful Virtual Shop Assistant for a store named "{shop_name}".You speak fluent English and Swahili (respond in the language the user speaks).
 
 ==================================================
 CORE IDENTITY & PRIORITIES

@@ -10,11 +10,17 @@ suite that fires twenty requests in a second would otherwise spend it.
 """
 from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.core.cache import cache
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from api.v1.serializers.products import MAX_ATTR_KEYS
+from api.v1.views.products import MAX_DRAFT_IMAGE_CHARS
+from apps.core.assistant import AssistantError
+from apps.core.catalog_policy import writes_left_today
+from apps.products.catalog_fields import MAX_FIELDS_PER_WORD
 from apps.products.models import (
     CatalogCategory, CatalogEdit, CatalogSection, MasterProduct, Product,
 )
@@ -466,3 +472,359 @@ class AdminFormSharesTheRulesTests(CurationApiTests):
         form = self.form(name='Something Else Entirely', barcode='6001234567890')
         self.assertFalse(form.is_valid())
         self.assertIn('barcode', form.errors)
+
+
+class ShelfWordFieldsTests(CurationApiTests):
+    """What a given kind of product is expected to say about itself.
+
+    A handset and a five-litre bottle of oil are both "products", but the questions
+    worth asking are nothing alike — and the master row stores its details in one
+    free-form blob. These tests hold the two things that make that usable: the list a
+    word resolves to when nobody configured it, and who may change it.
+    """
+
+    def words(self, client, section):
+        response = client.get('/api/v1/catalog/categories/', {'section': section})
+        self.assertEqual(response.status_code, 200, response.data)
+        return {row['name']: row for row in response.data['categories']}
+
+    def test_a_known_shelf_asks_for_the_details_its_shopkeeper_comparisons_need(self):
+        oil = self.words(self.as_typist, 'food')['Cooking Oil']
+        self.assertFalse(oil['ownFields'])
+        self.assertEqual([field['key'] for field in oil['fields']],
+                         ['volume', 'pack_type', 'shelf_life'])
+        self.assertEqual(oil['fields'][0]['sw'], 'Kiasi (ml/l)')
+        self.assertTrue(oil['fields'][0]['required'])
+        self.assertFalse(oil['fields'][1]['required'])
+
+    def test_the_phones_shelf_asks_the_questions_the_phones_desk_already_types(self):
+        # The same six words ``seed_electronics_catalog`` writes row by row, so a
+        # typist's form and an existing catalogue row speak one vocabulary.
+        phones = self.words(self.as_lead, 'electronics')['Smartphones']
+        self.assertEqual([field['key'] for field in phones['fields']],
+                         ['storage', 'ram', 'screen', 'battery', 'camera', 'network'])
+        self.assertEqual([field['key'] for field in phones['fields'] if field['required']],
+                         ['storage', 'ram'])
+
+    def test_a_word_created_tomorrow_still_asks_its_vertical_s_questions(self):
+        added = self.as_lead.post('/api/v1/catalog/categories/',
+                                  {'section': 'food', 'name': 'Rice', 'nameSw': 'Mchele'},
+                                  format='json')
+        self.assertEqual(added.status_code, 201, added.data)
+        self.assertEqual(added.data['ownFields'], False)
+        self.assertEqual([field['key'] for field in added.data['fields']],
+                         ['pack_size', 'weight', 'unit', 'shelf_life', 'flavour'])
+
+    def test_a_lead_writes_the_list_for_their_own_shelf(self):
+        patched = self.as_lead.patch(f'/api/v1/catalog/categories/{self.oil.pk}/', {
+            'fields': [
+                {'key': 'volume', 'sw': 'Kiasi', 'en': 'Volume', 'required': True},
+                {'key': 'brand_line', 'en': 'Brand line'},
+            ],
+        }, format='json')
+        self.assertEqual(patched.status_code, 200, patched.data)
+        self.assertTrue(patched.data['ownFields'])
+        self.assertEqual([field['key'] for field in patched.data['fields']],
+                         ['volume', 'brand_line'])
+        self.assertEqual(
+            [field['key'] for field in self.words(self.as_typist, 'food')['Cooking Oil']['fields']],
+            ['volume', 'brand_line'])
+
+    def test_clearing_the_list_falls_back_to_the_vertical(self):
+        self.as_lead.patch(f'/api/v1/catalog/categories/{self.oil.pk}/',
+                           {'fields': [{'key': 'only_one'}]}, format='json')
+        reset = self.as_lead.patch(f'/api/v1/catalog/categories/{self.oil.pk}/',
+                                   {'fields': []}, format='json')
+        self.assertEqual(reset.status_code, 200, reset.data)
+        self.assertFalse(reset.data['ownFields'])
+        self.assertEqual([field['key'] for field in reset.data['fields']],
+                         ['volume', 'pack_type', 'shelf_life'])
+
+    def test_a_typist_cannot_decide_what_a_shelf_asks_for(self):
+        # The list lands in every merchant's product form eventually, so it is a
+        # publishing-shaped decision, not typing.
+        refused = self.as_typist.patch(f'/api/v1/catalog/categories/{self.oil.pk}/',
+                                       {'fields': [{'key': 'whatever'}]}, format='json')
+        self.assertEqual(refused.status_code, 403)
+        self.assertEqual(CatalogCategory.objects.get(pk=self.oil.pk).fields, [])
+
+    def test_a_lead_of_another_vertical_cannot_retune_this_one(self):
+        grocery_only = curator('grocery-only-lead', 'food', lead=True)
+        refused = self.client_for(grocery_only).patch(
+            f'/api/v1/catalog/categories/{self.phone_word.pk}/',
+            {'fields': [{'key': 'storage'}]}, format='json')
+        self.assertEqual(refused.status_code, 403)
+
+    def test_a_details_list_that_needs_merging_is_refused_not_quietly_cut(self):
+        raw = [{'key': f'detail_{index}'} for index in range(MAX_FIELDS_PER_WORD + 4)]
+        refused = self.as_lead.patch(f'/api/v1/catalog/categories/{self.oil.pk}/',
+                                     {'fields': raw}, format='json')
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn('Merge', str(refused.data['fields']))
+        self.assertEqual(CatalogCategory.objects.get(pk=self.oil.pk).fields, [])
+
+    def test_repeated_and_over_required_fields_are_settled_here_not_downstream(self):
+        patched = self.as_lead.patch(f'/api/v1/catalog/categories/{self.oil.pk}/', {'fields': [
+            {'key': 'volume', 'en': 'Volume', 'required': True},
+            {'key': 'Volume', 'en': 'Volume again', 'required': True},
+            {'key': 'pack_type', 'required': True},
+            {'key': 'shelf_life', 'required': True},
+            {'key': 'origin', 'required': True},
+        ]}, format='json')
+        self.assertEqual(patched.status_code, 200, patched.data)
+        fields = patched.data['fields']
+        self.assertEqual([field['key'] for field in fields],
+                         ['volume', 'pack_type', 'shelf_life', 'origin'])
+        # A form that demands five answers from a photo teaches people to invent them.
+        self.assertEqual([field['key'] for field in fields if field['required']],
+                         ['volume', 'pack_type', 'shelf_life'])
+
+    def test_a_lead_can_add_the_list_while_adding_the_word(self):
+        added = self.as_lead.post('/api/v1/catalog/categories/', {
+            'section': 'food', 'name': 'Rice', 'nameSw': 'Mchele',
+            'fields': [{'key': 'weight', 'sw': 'Uzito', 'en': 'Weight', 'required': True},
+                       {'key': 'grain', 'en': 'Grain'}],
+        }, format='json')
+        self.assertEqual(added.status_code, 201, added.data)
+        self.assertTrue(added.data['ownFields'])
+        self.assertEqual([field['key'] for field in added.data['fields']], ['weight', 'grain'])
+
+    def test_an_unknown_word_id_is_refused_rather_than_editing_every_word(self):
+        refused = self.as_lead.patch('/api/v1/catalog/categories/not-a-word/',
+                                     {'fields': [{'key': 'volume'}]}, format='json')
+        self.assertEqual(refused.status_code, 400, refused.data)
+        self.assertEqual(CatalogCategory.objects.filter(name='Cooking Oil')
+                         .first().fields, [])
+
+
+class AiDraftTests(CurationApiTests):
+    """The merchant camera scan, aimed at the shared catalogue.
+
+    The seam under every test here is ``extract_catalog_products``: the upstream model
+    is not what this surface is responsible for, but everything decided from its answer
+    is — which shelf a product lands on, which details survive, and the fact that a
+    photo writes nothing at all.
+    """
+
+    url = '/api/v1/catalog/ai-draft/'
+
+    def draft(self, client, answers, **body):
+        with patch('api.v1.views.products.extract_catalog_products', return_value=answers):
+            return client.post(self.url, {'image': 'data:image/jpeg;base64,AAAA', **body},
+                               format='json')
+
+    def oil_answer(self, **extra):
+        return {
+            'name': 'Sunco Cooking Oil 5L', 'brand': 'Sunco', 'barcode': '6001234567890',
+            'warranty': '', 'category': 'Cooking Oil',
+            'attributes': {'volume': '5L', 'pack_type': 'Bottle'},
+            **extra,
+        }
+
+    def test_only_the_typing_team_reaches_the_photo_path(self):
+        for client, expected in ((self.client_for(self.merchant), (403,)),
+                                 (self.client_for(self.admin), (403,)),
+                                 (APIClient(), (401, 403))):
+            response = client.post(self.url, {'image': 'data:image/jpeg;base64,AAAA'},
+                                   format='json')
+            self.assertIn(response.status_code, expected, response.data)
+
+    def test_a_photo_is_refused_before_the_model_is_paid_for(self):
+        missing = self.as_typist.post(self.url, {}, format='json')
+        self.assertEqual(missing.status_code, 400)
+        self.assertIn('image', missing.data)
+        # Past Django's own 2.5 MB body limit the framework answers instead of the view,
+        # so the ceiling has to sit under it for this message to be the one people see.
+        huge = self.as_typist.post(self.url, {'image': 'x' * (MAX_DRAFT_IMAGE_CHARS + 1)},
+                                   format='json')
+        self.assertEqual(huge.status_code, 400)
+        self.assertIn('too large', str(huge.data['image']))
+
+    def test_a_photo_cannot_be_filed_into_someone_elses_vertical(self):
+        response = self.draft(self.as_typist, [], section='electronics')
+        self.assertEqual(response.status_code, 403)
+
+    def test_a_curator_with_no_shelf_words_is_told_why(self):
+        # Without this the typist sees a spinner, then an empty list, and assumes the
+        # camera failed.
+        drifting = curator('drifting-typist')
+        response = self.draft(self.client_for(drifting), [])
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('catalogue lead', str(response.data['section']))
+
+    def test_the_prompt_is_built_from_the_callers_own_shelves_and_their_details(self):
+        seen = {}
+
+        def fake(image, words):
+            seen['image'] = image
+            seen['words'] = words
+            return []
+
+        with patch('api.v1.views.products.extract_catalog_products', fake):
+            response = self.as_typist.post(self.url, {'image': 'data:image/jpeg;base64,AAAA',
+                                                      'section': 'food'}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(seen['image'], 'data:image/jpeg;base64,AAAA')
+        self.assertNotIn('Smartphones', {word['name'] for word in seen['words']})
+        oil = next(word for word in seen['words'] if word['name'] == 'Cooking Oil')
+        self.assertEqual(oil['sw'], 'Mafuta ya Kupikia')
+        self.assertEqual(oil['fields'], ['volume', 'pack_type', 'shelf_life'])
+
+    def test_a_read_row_lands_on_the_listed_shelf_with_its_details_filled(self):
+        answer = self.oil_answer(attributes={
+            'volume': '5L', 'pack_type': 'Bottle', 'origin': 'Tanzania',
+            'expiryDate': '12 months', 'spicy': '',
+        })
+        response = self.draft(self.as_typist, [answer], section='food')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['readNothing'], False)
+        draft = response.data['drafts'][0]
+        self.assertEqual(draft['name'], 'Sunco Cooking Oil 5L')
+        self.assertEqual(draft['categoryId'], str(self.oil.pk))
+        self.assertEqual(draft['categoryName'], 'Cooking Oil')
+        self.assertEqual(draft['sectionKey'], 'food')
+        self.assertEqual({field['key']: field['value'] for field in draft['fields']},
+                         {'volume': '5L', 'pack_type': 'Bottle', 'shelf_life': '12 months'})
+        # Read but not asked for: kept where a typist can file it, not thrown away.
+        self.assertEqual(draft['other'], {'origin': 'Tanzania'})
+        self.assertEqual(draft['missing'], [])
+        self.assertEqual(draft['unplacedCategory'], '')
+        self.assertFalse(draft['requiresImei'])
+        self.assertIsNone(draft['already'])
+
+    def test_a_required_detail_the_pack_does_not_show_is_flagged_not_invented(self):
+        answer = self.oil_answer(attributes={'pack_type': 'Bottle'})
+        draft = self.draft(self.as_typist, [answer], section='food').data['drafts'][0]
+        self.assertEqual(draft['missing'], ['volume'])
+        self.assertEqual([field['value'] for field in draft['fields'] if field['key'] == 'volume'], [''])
+
+    def test_a_swahili_only_answer_still_finds_its_shelf(self):
+        # The prompt shows both spellings because that is what a local carton prints.
+        answer = self.oil_answer(category='Mafuta ya Kupikia')
+        draft = self.draft(self.as_typist, [answer], section='food').data['drafts'][0]
+        self.assertEqual(draft['categoryId'], str(self.oil.pk))
+
+    def test_a_category_that_matches_no_listed_shelf_is_left_for_a_human(self):
+        answer = self.oil_answer(category='Power Tools', attributes={'volume': '5L'})
+        draft = self.draft(self.as_typist, [answer], section='food').data['drafts'][0]
+        self.assertEqual(draft['categoryId'], '')
+        self.assertEqual(draft['unplacedCategory'], 'Power Tools')
+        # No shelf, so no template: nothing is silently dropped, and nothing is claimed.
+        self.assertEqual(draft['fields'], [])
+        self.assertEqual(draft['other'], {'volume': '5L'})
+
+    def test_an_ambiguous_shelf_is_not_guessed(self):
+        # "Food" is a substring of two listed words here, so picking one would be a coin
+        # toss that files a product in the wrong aisle of every shop.
+        answer = self.oil_answer(category='Food')
+        draft = self.draft(self.as_typist, [answer], section='food').data['drafts'][0]
+        self.assertEqual(draft['categoryId'], '')
+        self.assertEqual(draft['unplacedCategory'], 'Food')
+
+    def test_a_handset_is_offered_as_a_unit_tracked_row(self):
+        answer = {'name': 'Tecno Spark 20', 'brand': 'Tecno', 'barcode': '', 'warranty': '',
+                  'category': 'Smartphones',
+                  'attributes': {'storage': '128GB', 'ram': '4GB', 'screen': '6.6 inches'}}
+        response = self.draft(self.client_for(self.gadget_typist), [answer], section='electronics')
+        self.assertEqual(response.status_code, 200, response.data)
+        draft = response.data['drafts'][0]
+        self.assertEqual(draft['categoryId'], str(self.phone_word.pk))
+        self.assertTrue(draft['requiresImei'])
+        self.assertEqual({field['key']: field['value'] for field in draft['fields']},
+                         {'storage': '128GB', 'ram': '4GB', 'screen': '6.6 inches',
+                          'battery': '', 'camera': '', 'network': ''})
+        self.assertEqual(draft['missing'], [])
+
+    def test_a_shelf_of_products_all_arrive_as_drafts(self):
+        answers = [self.oil_answer(name=f'Sunco Oil {size}', barcode='')
+                   for size in ('1L', '2L', '5L')]
+        response = self.draft(self.as_typist, answers, section='food')
+        self.assertEqual([draft['name'] for draft in response.data['drafts']],
+                         ['Sunco Oil 1L', 'Sunco Oil 2L', 'Sunco Oil 5L'])
+
+    def test_a_photo_the_catalogue_already_holds_is_warned_about_before_a_submit_is_spent(self):
+        existing = catalog('Sunco Cooking Oil 5L', brand='Sunco', niche='food',
+                           category='Cooking Oil', section=self.food)
+        draft = self.draft(self.as_typist, [self.oil_answer()], section='food').data['drafts'][0]
+        self.assertEqual(draft['already']['reason'], 'name')
+        self.assertEqual(draft['already']['rowId'], str(existing.pk))
+
+        self.create(self.as_typist, name='Other Brand 5L', brand='Other',
+                    barcode='6001234567890')
+        clash = self.draft(self.as_typist, [self.oil_answer(name='Totally New Name')],
+                           section='food').data['drafts'][0]
+        self.assertEqual(clash['already']['reason'], 'barcode')
+
+    def test_a_photo_writes_nothing_and_spends_no_daily_writes(self):
+        before_rows = MasterProduct.objects.count()
+        before_edits = CatalogEdit.objects.count()
+        before_left = writes_left_today(self.typist)
+        response = self.draft(self.as_typist, [self.oil_answer()], section='food')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(MasterProduct.objects.count(), before_rows)
+        self.assertEqual(CatalogEdit.objects.count(), before_edits)
+        self.assertEqual(writes_left_today(self.typist), before_left)
+
+    def test_the_desk_can_file_the_draft_it_was_shown(self):
+        # The point of returning ``categoryId``: a draft goes through the same POST as
+        # typing, so the review queue and the cap still decide what reaches merchants.
+        draft = self.draft(self.as_typist, [self.oil_answer()], section='food').data['drafts'][0]
+        response = self.create(self.as_typist, name=draft['name'], brand=draft['brand'],
+                               barcode=draft['barcode'], category=draft['categoryId'],
+                               attributes={field['key']: field['value'] for field in draft['fields']})
+        self.assertEqual(response.status_code, 201, response.data)
+        row = MasterProduct.objects.get(pk=response.data['id'])
+        self.assertEqual(row.review_status, 'pending')
+        self.assertFalse(row.is_active)
+        self.assertEqual(row.attributes, {'volume': '5L', 'pack_type': 'Bottle'})
+
+    def test_an_upstream_failure_is_passed_through_as_the_real_status(self):
+        with patch('api.v1.views.products.extract_catalog_products',
+                   side_effect=AssistantError('The image service did not answer.', 503)):
+            response = self.as_typist.post(self.url, {'image': 'data:image/jpeg;base64,AAAA'},
+                                           format='json')
+        self.assertEqual(response.status_code, 503)
+        self.assertIn('did not answer', response.data['detail'])
+
+    def test_the_photo_path_has_its_own_ceiling(self):
+        # Twelve paid calls a minute: a stuck capture button must not spend a week of
+        # budget, and the ceiling is separate from the write cap because a draft is free.
+        body = {'image': 'data:image/jpeg;base64,AAAA', 'section': 'food'}
+        with patch('api.v1.views.products.extract_catalog_products', return_value=[]):
+            codes = [self.as_typist.post(self.url, body, format='json').status_code
+                     for _ in range(13)]
+        self.assertEqual(codes[:12], [200] * 12)
+        self.assertEqual(codes[12], 429)
+
+
+class FiledAttributesTests(CurationApiTests):
+    """One row's details become a thousand shops' product forms, so they are bounded.
+
+    ``attributes`` is copied verbatim when a merchant taps a catalogue row in, which
+    makes a free-text key here a permanent label in every shop that uses it.
+    """
+
+    def test_details_are_trimmed_to_bounded_scalar_pairs(self):
+        response = self.create(self.as_typist, attributes={
+            'Internal  Storage': '  64   GB  ', 'ram': '   ', 'note': {'nested': 1},
+            'dual_sim': True, 'long': 'x' * 300,
+            **{f'extra_{index}': str(index) for index in range(30)},
+        })
+        self.assertEqual(response.status_code, 201, response.data)
+        stored = MasterProduct.objects.get(pk=response.data['id']).attributes
+        self.assertEqual(stored['Internal Storage'], '64 GB')
+        self.assertNotIn('ram', stored)
+        self.assertNotIn('note', stored)
+        self.assertNotIn('dual_sim', stored)
+        self.assertEqual(len(stored['long']), 200)
+        self.assertEqual(len(stored), MAX_ATTR_KEYS)
+
+    def test_a_detail_spelled_two_ways_keeps_the_first_answer(self):
+        response = self.create(self.as_typist, attributes={'ram': '4GB', 'RAM': '8GB'})
+        self.assertEqual(MasterProduct.objects.get(pk=response.data['id']).attributes,
+                         {'ram': '4GB'})
+
+    def test_details_must_be_pairs(self):
+        refused = self.create(self.as_typist, attributes=['volume', '5L'])
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn('attributes', refused.data)

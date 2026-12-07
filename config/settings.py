@@ -380,6 +380,10 @@ REST_FRAMEWORK = {
         # real limit; this stops a stuck submit button or a scripted client from
         # spending that whole budget in a minute.
         'catalog_write': '40/minute',
+        # Catalogue photo reads. Each call is a paid vision request, and a typing team
+        # photographs cartons all day, so the draft endpoint gets a rate of its own
+        # instead of inheriting nothing from the merchant scan endpoints.
+        'catalog_ai': '12/minute',
     },
 }
 

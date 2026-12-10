@@ -3,6 +3,7 @@ from decimal import Decimal, InvalidOperation
 from django.db import IntegrityError, transaction
 from django.core.exceptions import ValidationError
 from .models import Inventory, InventoryMovement, MasterProduct, Product, Branch, Category, InventorySerialItem
+from .catalog_fields import product_columns_from_specs
 
 
 def catalog_identity(brand, name) -> str:
@@ -530,8 +531,12 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
                     warranty=master.default_warranty[:255],
                     image_url=master.image_url,
                     requires_imei=master.requires_imei,
-                    # Specs ride over so the shelf shows what the picker promised.
+                    # Specs ride over so the shelf shows what the picker promised, and
+                    # the ones the shop keeps its own columns for (a shoe's size, a
+                    # fabric's colour) land in those columns too — otherwise the POS
+                    # sells a "Bata ya Kamba" with no size on it.
                     attributes=dict(master.attributes or {}),
+                    **product_columns_from_specs(master.attributes),
                     unit='pcs',
                     buying_price=item.get('buying_price') or Decimal('0'),
                     selling_price=item.get('selling_price') or Decimal('0'),

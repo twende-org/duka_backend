@@ -137,6 +137,35 @@ class TapToAddTests(TestCase):
         product.attributes['screen'] = '6.6'
         self.assertEqual(specs.attributes['screen'], '6.78')
 
+    def test_a_size_answer_fills_the_shelf_column_the_pos_reads(self):
+        shoe = catalog('Bata ya Kamba', brand='Kamba', category='Shoes', niche='fashion',
+                       attributes={'size': 'UK8', 'colour': 'Brown'})
+        product = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch,
+            [{'master_product': shoe, 'selling_price': Decimal('1200'), 'quantity': 6}],
+        )[0]
+        # The POS, the shelf labels and the product filters read these columns. A size
+        # that only lands in the spec box is invisible to all three, which is how a
+        # shoe shop ends up selling "Bata ya Kamba" with no size on the till at all.
+        self.assertEqual(product.size, 'UK8')
+        self.assertEqual(product.color, 'Brown')
+        # The spec answer stays too — the detail sheet still shows the whole list.
+        self.assertEqual(product.attributes['size'], 'UK8')
+        self.assertEqual(product.unit, 'pcs')
+
+    def test_a_pack_count_is_not_a_size(self):
+        oil = catalog('Sunco 5L', brand='Sunco', category='Cooking Oil', niche='food',
+                      attributes={'pack_size': '12 kwa kartoni', 'weight': '5 litres'})
+        product = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch,
+            [{'master_product': oil, 'selling_price': Decimal('1500'), 'quantity': 4}],
+        )[0]
+        # "12 kwa kartoni" is how many bottles sit in a carton. Sizing a cooking oil by
+        # it would put a number a shopper reads as a shoe size onto a bottle of oil.
+        self.assertIsNone(product.size)
+        self.assertEqual(product.attributes['pack_size'], '12 kwa kartoni')
+        self.assertEqual(product.weight, '5 litres')
+
     def test_a_second_tap_leaves_merchant_edited_specs_alone(self):
         payload = {'master_product': self.phone, 'selling_price': Decimal('210000'), 'quantity': 1}
         first = bulk_tap_to_add_products(self.shop, self.owner, self.branch, [payload])[0]
@@ -148,6 +177,23 @@ class TapToAddTests(TestCase):
         }])[0]
         # Specs belong to the merchant from the first add onward, like the name.
         self.assertEqual(second.attributes['condition'], 'Used - like new')
+
+    def test_a_second_tap_does_not_overwrite_a_size_the_shop_set(self):
+        shoe = catalog('Bata ya Kamba', brand='Kamba', category='Shoes', niche='fashion',
+                       attributes={'size': 'UK8'})
+        first = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch,
+            [{'master_product': shoe, 'selling_price': Decimal('1200'), 'quantity': 1}],
+        )[0]
+        first.size = 'UK9'  # this shop stocks the nines
+        first.save(update_fields=['size'])
+
+        second = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch, [{'master_product': shoe}],
+        )[0]
+        # Carrying a spec answer into ``size`` must not undo the rule above: a re-tap
+        # restocks, it does not retype the merchant's own shelf.
+        self.assertEqual(second.size, 'UK9')
 
     def test_stock_goes_through_the_movement_ledger(self):
         product = bulk_tap_to_add_products(

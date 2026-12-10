@@ -167,6 +167,38 @@ class FilingRowsTests(CurationApiTests):
         self.assertIn('name', response.data)
         self.assertEqual(MasterProduct.objects.filter(review_status='pending').count(), 1)
 
+    def test_a_size_shelf_names_the_rule_instead_of_only_the_clash(self):
+        # On a shelf stocked by size, the second size really is another product, so
+        # "edit that row instead" — correct for a true duplicate — is a dead end. The
+        # refusal has to say what makes the rows differ.
+        catalog('Bata ya Kamba', brand='Kamba', niche='fashion', category='Shoes',
+                attributes={'size': 'UK8'})
+        response = self.create(self.as_typist, name='Bata ya Kamba', brand='Kamba')
+        self.assertEqual(response.status_code, 400, response.data)
+        message = str(response.data['name'])
+        self.assertIn('already in the catalogue', message)
+        self.assertIn('stocked by size', message)
+        self.assertIn('UK8', message)
+
+    def test_a_clash_on_a_shelf_that_never_asked_for_a_size_gives_no_size_advice(self):
+        self.create(self.as_typist, attributes={'pack_size': '6 kwa kartoni'})
+        response = self.create(self.as_lead, name='sunco   5l')
+        self.assertEqual(response.status_code, 400, response.data)
+        # "pack_size" is a carton count, not a size: an oil bottle told in the same
+        # breath as a shoe would teach the typist a rule this shelf does not use.
+        self.assertNotIn('stocked by', str(response.data['name']))
+
+    def test_a_row_already_named_after_its_size_is_not_told_to_rename_it(self):
+        catalog('Bata ya Kamba UK8', brand='Kamba', niche='fashion', category='Shoes',
+                attributes={'size': 'UK8'})
+        response = self.create(self.as_typist, name='Bata ya Kamba UK8', brand='Kamba')
+        self.assertEqual(response.status_code, 400, response.data)
+        # Same name, same size: this one genuinely is the duplicate, so the plain
+        # "edit that row" answer stands and a rename suggestion would send them off
+        # to file the same shoe a third time.
+        self.assertIn('already in the catalogue', str(response.data['name']))
+        self.assertNotIn('stocked by', str(response.data['name']))
+
     def test_a_reused_barcode_is_refused(self):
         self.create(self.as_typist, barcode='6001234567890')
         response = self.create(self.client_for(self.gadget_typist), name='Kampala Sugar 1kg',
@@ -466,6 +498,13 @@ class AdminFormSharesTheRulesTests(CurationApiTests):
         form = self.form(name='sunco   cooking oil 5l')
         self.assertFalse(form.is_valid())
         self.assertIn('name', form.errors)
+
+    def test_the_admin_shows_the_same_size_rule_the_api_does(self):
+        catalog('Bata ya Kamba', brand='Kamba', niche='fashion', category='Shoes',
+                attributes={'size': 'UK8'})
+        form = self.form(name='Bata ya Kamba', brand='Kamba')
+        self.assertFalse(form.is_valid())
+        self.assertIn('stocked by size', str(form.errors['name']))
 
     def test_the_admin_refuses_a_code_already_filed(self):
         self.create(self.as_typist, barcode='6001234567890')

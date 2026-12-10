@@ -304,6 +304,59 @@ def value_for_key(fields: dict, key: str) -> str:
     return ''
 
 
+#: A typist answering "Saizi: UK8" is naming the thing a merchant stocks by size, so the
+#: answer has to reach ``Product.size`` — the column the POS, the labels and the filters
+#: read — and not sit only in the spec box. Keys are matched exactly on purpose:
+#: ``pack_size`` on a medicine shelf means "12 kwa kartoni", which is not a size.
+SPEC_PRODUCT_COLUMNS = (
+    ('size', 'size'),
+    ('colour', 'color'),
+    ('color', 'color'),
+    ('weight', 'weight'),
+)
+
+
+def product_columns_from_specs(attributes) -> dict:
+    """The shop-product columns a catalogue row's spec answers fill in."""
+    if not isinstance(attributes, dict):
+        return {}
+    lowered = {str(key).strip().lower(): value for key, value in attributes.items()}
+    columns: dict = {}
+    for spec_key, column in SPEC_PRODUCT_COLUMNS:
+        if column in columns:
+            continue
+        value = lowered.get(spec_key)
+        if isinstance(value, (str, int, float)) and str(value).strip():
+            columns[column] = ' '.join(str(value).split())[:100]
+    return columns
+
+
+def variant_hint(row) -> str:
+    """The naming rule for a shelf that is stocked by size or colour.
+
+    Identity is brand + name, so the second size of a shoe has to differ in its
+    name or the duplicate guard sends the typist away. "Edit that row instead" —
+    right for a real duplicate — reads as a dead end here, because the typist is
+    holding a genuinely different product.
+
+    Only a row that never picked its size up into the name needs telling: when the
+    filed name already carries the answer, the two really are the same product and
+    advice to rename it would be wrong.
+    """
+    answers = getattr(row, 'attributes', None)
+    answers = answers if isinstance(answers, dict) else {}
+    name = ' '.join(str(getattr(row, 'name', '') or '').split())
+    for key, label in (('size', 'size'), ('colour', 'colour'), ('color', 'colour')):
+        value = ' '.join(str(answers.get(key) or '').split())
+        if not value:
+            continue
+        if value.lower() in name.lower():
+            return ''
+        return (f'This shelf is stocked by {label}: name each row after its {label}, '
+                f'like "{name} {value}", or the next {label} files as a duplicate of this one.')
+    return ''
+
+
 def defaults_for(section_key: str, word_name: str = '') -> list:
     """The field list a word uses when its own ``fields`` column is empty."""
     named = WORD_FIELDS.get(section_key) or {}

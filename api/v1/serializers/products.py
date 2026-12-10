@@ -8,6 +8,7 @@ from apps.shops.models import Shop, Branch
 from apps.core.catalog_policy import can_write_section
 # pyrefly: ignore [missing-import]
 from apps.products.services import catalog_barcode_clash, catalog_name_clash
+from apps.products.catalog_fields import variant_hint
 from apps.core.legacy import LegacyPrimaryKeyRelatedField, app_id
 from django.contrib.auth import get_user_model
 from django.utils.text import slugify
@@ -522,10 +523,12 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
         brand = attrs.get('brand', getattr(instance, 'brand', ''))
         clash = catalog_name_clash(name, brand, exclude=instance)
         if clash is not None:
-            raise serializers.ValidationError({
-                'name': f'"{str(clash).strip()}" is already in the catalogue as '
-                        f'{clash.review_status}. Edit that row instead of adding a second one.',
-            })
+            detail = (f'"{str(clash).strip()}" is already in the catalogue as '
+                      f'{clash.review_status}. Edit that row instead of adding a second one.')
+            hint = variant_hint(clash)
+            if hint:
+                detail = f'{detail} {hint}'
+            raise serializers.ValidationError({'name': detail})
 
         code = attrs.get('barcode', getattr(instance, 'barcode', ''))
         other = catalog_barcode_clash(code, exclude=instance)

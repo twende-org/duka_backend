@@ -7,6 +7,8 @@ from apps.products.models import (
 )
 # pyrefly: ignore [missing-import]
 from apps.products.services import catalog_barcode_clash, catalog_name_clash
+# pyrefly: ignore [missing-import]
+from apps.products.catalog_fields import variant_hint
 
 
 @admin.register(CatalogSection)
@@ -130,9 +132,11 @@ class MasterProductAdminForm(forms.ModelForm):
         if name:
             clash = catalog_name_clash(name, cleaned.get('brand') or '', exclude=self.instance)
             if clash is not None:
+                hint = variant_hint(clash)
                 self.add_error('name', (
                     f'"{str(clash).strip()}" is already in the catalogue as {clash.review_status}. '
                     'Edit that row instead of adding a second one.'
+                    + (f' {hint}' if hint else '')
                 ))
         other = catalog_barcode_clash(cleaned.get('barcode'), exclude=self.instance)
         if other is not None:

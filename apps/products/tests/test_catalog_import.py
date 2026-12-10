@@ -101,6 +101,19 @@ class DryRunTests(SheetCommandTests):
         self.assertIn('already in the catalogue', report)
         self.assertEqual(len(self.rows()), 1)
 
+    def test_a_size_shelf_tells_the_sheet_how_to_name_the_next_row(self):
+        curator('shoe-typist', 'fashion')
+        catalog('Bata ya Kamba', brand='Kamba', niche='fashion', category='Shoes',
+                section=CatalogSection.objects.get(key='fashion'), attributes={'size': 'UK8'})
+        report, _ = self.run_command(
+            self.sheet('Bata ya Kamba,Kamba,Shoes,fashion,,'),
+            as_user='shoe-typist@example.com')
+        # Two hundred rows pasted from a price list: a refusal that only says
+        # "already filed" sends the typist back tomorrow with the same sheet.
+        self.assertIn('already in the catalogue', report)
+        self.assertIn('stocked by size', report)
+        self.assertIn('UK8', report)
+
     def test_the_same_product_twice_in_one_sheet_is_caught(self):
         report, _ = self.run_command(self.sheet(
             'Sunco 5L,Sunco,Cooking Oil,food,,,',

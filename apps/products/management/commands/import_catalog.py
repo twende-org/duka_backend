@@ -40,6 +40,8 @@ from apps.products.models import CatalogCategory, CatalogSection, MasterProduct
 from apps.products.services import (
     catalog_barcode_clash, catalog_name_clash, catalog_snapshot, log_catalog_edit,
 )
+# pyrefly: ignore [missing-import]
+from apps.products.catalog_fields import variant_hint
 from apps.users.models import User
 
 TRUTHY = {'1', 'true', 'yes', 'y', 'ndiyo', 'imei'}
@@ -234,7 +236,9 @@ class Command(BaseCommand):
 
         clash = catalog_name_clash(name, brand)
         if clash is not None:
-            return f'already in the catalogue as {clash.review_status} ("{str(clash).strip()}")'
+            reason = f'already in the catalogue as {clash.review_status} ("{str(clash).strip()}")'
+            hint = variant_hint(clash)
+            return f'{reason} — {hint}' if hint else reason
         if cells['barcode'] and not ean_check_digit_ok(cells['barcode']):
             return f'barcode "{cells["barcode"]}" has a wrong check digit — a till would mis-scan it'
         code_clash = catalog_barcode_clash(cells['barcode'])

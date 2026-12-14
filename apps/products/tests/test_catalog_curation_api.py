@@ -20,7 +20,10 @@ from api.v1.serializers.products import MAX_ATTR_KEYS
 from api.v1.views.products import MAX_DRAFT_IMAGE_CHARS
 from apps.core.assistant import AssistantError
 from apps.core.catalog_policy import writes_left_today
-from apps.products.catalog_fields import MAX_FIELDS_PER_WORD
+from apps.products.catalog_ai import offered_words, prompt_words
+from apps.products.catalog_fields import (
+    FIELD_TYPES, HINT_MAX, MAX_FIELDS_PER_WORD, OPTION_MAX, UNIT_CHOICES, defaults_for,
+)
 from apps.products.models import (
     CatalogCategory, CatalogEdit, CatalogSection, MasterProduct, Product,
 )
@@ -493,6 +496,14 @@ class AdminFormSharesTheRulesTests(CurationApiTests):
         self.assertTrue(row.is_active)
         self.assertEqual(row.category_name, 'Cooking Oil')
 
+    def test_the_admin_shapes_an_answer_the_same_way_the_desk_does(self):
+        # Two doors, one vocabulary: an owner's row that stores "5 litres" beside the
+        # till's "litre" is the same split the curator API was fixed for.
+        form = self.form(attributes='{"volume": "5 litres", "pack_type": "Bottle"}')
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.cleaned_data['attributes'],
+                         {'volume': '5 litre', 'pack_type': 'Bottle'})
+
     def test_the_admin_refuses_a_second_spelling_of_a_row(self):
         self.create(self.as_typist, name='Sunco Cooking Oil 5L')
         form = self.form(name='sunco   cooking oil 5l')
@@ -685,9 +696,29 @@ class ShelfWordFieldsTests(CurationApiTests):
         # normalising would mean the default door and the configured door disagree.
         for word in self.words(self.as_typist, 'food').values():
             for field in word['fields']:
-                self.assertIn(field['type'], ('text', 'measure', 'number', 'choice',
-                                              'yesno', 'date'), f'{word["name"]}:{field["key"]}')
-                self.assertNotIn('unit', field)
+                self.assertIn(field['type'], FIELD_TYPES, f'{word["name"]}:{field["key"]}')
+                self.assertIn(field.get('unit'), (None, *UNIT_CHOICES),
+                              f'{word["name"]}:{field["key"]} declares a unit no form offers')
+                for option in field.get('options', ()):
+                    self.assertLessEqual(len(option), OPTION_MAX, field['key'])
+                self.assertLessEqual(len(field.get('hint', '')), HINT_MAX, field['key'])
+
+    def test_the_families_that_type_most_ask_questions_with_shapes(self):
+        # The five families this platform types most, checked by what the desk is handed:
+        # the answers that decide a shelf (unit, count, size, grade) must not be text boxes.
+        expected = {
+            ('food', 'Fresh Food'): {'unit': 'unit', 'weight': 'measure'},
+            ('food', 'Beverages'): {'volume': 'measure', 'pack_count': 'number'},
+            ('food', 'Water & Soft Drinks'): {'volume': 'measure', 'pack_count': 'number'},
+            ('electronics', 'Smartphones'): {'network': 'choice'},
+            ('electronics', 'Feature Phones'): {'sim_slots': 'number'},
+            ('fashion', 'Shoes'): {'condition': 'choice'},
+            ('fashion', 'Men Clothing'): {'condition': 'choice'},
+            ('fashion', 'Children Clothing'): {'size': 'text'},
+        }
+        for (section, name), shapes in expected.items():
+            fields = {field['key']: field['type'] for field in defaults_for(section, name)}
+            self.assertEqual({key: fields.get(key) for key in shapes}, shapes, f'{section}/{name}')
 
     def test_a_lead_can_add_the_list_while_adding_the_word(self):
         added = self.as_lead.post('/api/v1/catalog/categories/', {
@@ -705,6 +736,101 @@ class ShelfWordFieldsTests(CurationApiTests):
         self.assertEqual(refused.status_code, 400, refused.data)
         self.assertEqual(CatalogCategory.objects.filter(name='Cooking Oil')
                          .first().fields, [])
+
+
+class AnswerShapingTests(CurationApiTests):
+    """A detail asked in a shape comes back stored in that shape.
+
+    Not tidiness for its own sake: ``Product.condition`` drives a storefront filter and a
+    POS badge, the unit decides how the till counts what is left, and each of those reads
+    one word. A row that says "Mitumba" while its column says "used" is one product a shop
+    can only find half the time — which is the same failure Day 1 fixed on the column.
+    """
+
+    def filed(self, attributes, client=None, category=None):
+        response = self.create(client or self.as_typist,
+                              category=str(category or self.oil.pk), attributes=attributes)
+        self.assertEqual(response.status_code, 201, response.data)
+        return MasterProduct.objects.get(pk=response.data['id'])
+
+    def test_a_measure_answer_keeps_its_count_and_takes_the_till_s_unit_word(self):
+        row = self.filed({'volume': '5L', 'pack_type': 'Bottle'})
+        self.assertEqual(row.attributes['volume'], '5 litre')
+        # An answer with no shape on its key is not touched by the measure rule.
+        self.assertEqual(row.attributes['pack_type'], 'Bottle')
+
+    def test_a_unit_answer_lands_on_the_word_the_till_counts_in(self):
+        fresh = CatalogCategory.objects.get(section=self.food, name='Fresh Food')
+        row = self.filed({'unit': 'Kilo', 'weight': '5 kg'}, category=fresh.pk)
+        self.assertEqual(row.attributes['unit'], 'kg')
+        self.assertEqual(row.attributes['weight'], '5 kg')
+
+    def test_a_grade_typed_in_swahili_is_stored_where_the_filters_look(self):
+        shoes = curator('shoe-lead', 'fashion', lead=True)
+        listed = CatalogCategory.objects.get(section__key='fashion', name='Shoes')
+        row = self.filed({'size': '42', 'condition': 'Mitumba'},
+                        client=self.client_for(shoes), category=listed.pk)
+        self.assertEqual(row.attributes['condition'], 'used')
+        self.assertEqual(row.attributes['size'], '42')
+
+    def test_a_count_stated_in_words_becomes_the_number_the_form_wants(self):
+        feature = CatalogCategory.objects.get(section=self.electronics, name='Feature Phones')
+        row = self.filed({'sim_slots': 'Dual', 'network': '4G LTE'},
+                        client=self.as_lead, category=feature.pk)
+        self.assertEqual(row.attributes['sim_slots'], '2')
+        # ``network`` is a picker, not a translation: "4G LTE" is nobody's listed word, so
+        # it survives as the typist read it rather than being cut to something the box
+        # never printed.
+        self.assertEqual(row.attributes['network'], '4G LTE')
+
+    def test_a_date_and_a_yes_no_answer_take_the_shape_the_lead_asked_for(self):
+        self.as_lead.patch(f'/api/v1/catalog/categories/{self.oil.pk}/', {'fields': [
+            {'key': 'volume', 'en': 'Volume'},
+            {'key': 'stocked_from', 'en': 'Arrival date', 'type': 'date'},
+            {'key': 'organic', 'en': 'Organic', 'type': 'yesno'},
+        ]}, format='json')
+        row = self.filed({'stocked_from': '12/06/2026', 'organic': 'Ndiyo'})
+        self.assertEqual(row.attributes['stocked_from'], '2026-06-12')
+        self.assertEqual(row.attributes['organic'], 'yes')
+
+    def test_an_answer_the_shape_cannot_read_is_kept_rather_than_refused(self):
+        # A typist told their own carton is invalid types what the form wants instead of
+        # what is on the box, and the shelf then holds a confident wrong number.
+        fresh = CatalogCategory.objects.get(section=self.food, name='Fresh Food')
+        row = self.filed({'unit': 'Kikapu', 'weight': 'about a kilo'}, category=fresh.pk)
+        self.assertEqual(row.attributes['unit'], 'Kikapu')
+        self.assertEqual(row.attributes['weight'], 'about a kilo')
+
+    def test_a_detail_the_shelf_never_asked_about_is_left_exactly_as_typed(self):
+        row = self.filed({'volume': '5L', 'origin': 'Tanzania', 'batch': '7'})
+        self.assertEqual(row.attributes['origin'], 'Tanzania')
+        self.assertEqual(row.attributes['batch'], '7')
+
+    def test_an_edit_that_leaves_the_shelf_pick_alone_is_shaped_too(self):
+        row = self.filed({'volume': '5L'})
+        edit = self.as_typist.patch(f'/api/v1/catalog/master-products/{row.pk}/',
+                                    {'attributes': {'volume': '1.5 l'}}, format='json')
+        self.assertEqual(edit.status_code, 200, edit.data)
+        self.assertEqual(edit.data['attributes']['volume'], '1.5 litre')
+
+    def test_an_edit_about_something_else_keeps_the_answers_already_filed(self):
+        # A rename is the most common edit a typist makes, and the form never resends the
+        # details it did not open. Shaping an answer that was not in the request hands back
+        # an empty dict, which writes a whole shelf's answers off the row.
+        row = self.filed({'volume': '5L'})
+        edit = self.as_typist.patch(f'/api/v1/catalog/master-products/{row.pk}/',
+                                    {'name': 'Sunco Cooking Oil 5L Twin'}, format='json')
+        self.assertEqual(edit.status_code, 200, edit.data)
+        self.assertEqual(edit.data['attributes'], {'volume': '5 litre'})
+
+    def test_an_empty_detail_list_sent_on_purpose_stays_empty(self):
+        # The desk clears a shelf's details by sending {} — an absent key means "leave them",
+        # an empty one means "there are none", and the two cannot be collapsed.
+        row = self.filed({'volume': '5L'})
+        edit = self.as_typist.patch(f'/api/v1/catalog/master-products/{row.pk}/',
+                                    {'attributes': {}}, format='json')
+        self.assertEqual(edit.status_code, 200, edit.data)
+        self.assertEqual(edit.data['attributes'], {})
 
 
 class AiDraftTests(CurationApiTests):
@@ -778,7 +904,62 @@ class AiDraftTests(CurationApiTests):
         self.assertNotIn('Smartphones', {word['name'] for word in seen['words']})
         oil = next(word for word in seen['words'] if word['name'] == 'Cooking Oil')
         self.assertEqual(oil['sw'], 'Mafuta ya Kupikia')
-        self.assertEqual(oil['fields'], ['volume', 'pack_type', 'shelf_life'])
+        self.assertEqual([field['key'] for field in oil['fields']],
+                         ['volume', 'pack_type', 'shelf_life'])
+
+    def test_the_reader_is_asked_for_each_answer_in_its_shape(self):
+        # A bare key lets the model answer "five litres" for a shelf whose shops read "5L";
+        # the shape is the only thing that makes the two agree before a typist has to fix it.
+        from apps.core.assistant import _catalog_words_hint
+
+        hint = _catalog_words_hint(prompt_words(offered_words(self.lead)))
+        self.assertIn('volume (number with its unit, e.g. 5 litre', hint)
+        self.assertIn('network [2G|3G|4G|5G]', hint)
+        self.assertIn('sim_slots (number only; 1 or 2', hint)
+        self.assertIn('storage (e.g. 128 GB)', hint)
+        # A plain text detail costs nothing: this block repeats for every shelf in the
+        # vertical on every photo, and a paid call is not the place to pad it out.
+        self.assertIn('origin, shelf_life', hint)
+        self.assertNotIn('origin (', hint)
+
+    def test_a_weight_is_never_asked_for_in_litres(self):
+        # The declared unit has to reach the prompt, or the shape instruction actively asks
+        # for a wrong answer on the shelf that most needs a true one.
+        from apps.core.assistant import _catalog_words_hint
+
+        oil = {'name': 'Cooking Oil', 'sw': 'Mafuta ya Kupikia', 'fields': [
+            {'key': 'weight', 'type': 'measure', 'unit': 'kg'},
+            {'key': 'volume', 'type': 'measure'},
+            {'key': 'pack_count', 'type': 'number'},
+        ]}
+        hint = _catalog_words_hint([oil])
+        self.assertIn('weight (number with its unit, e.g. 5 kg)', hint)
+        self.assertIn('volume (number with the unit printed on it)', hint)
+        self.assertIn('pack_count (number only)', hint)
+
+    def test_a_shelf_of_sixteen_details_is_not_photographed_against_ten(self):
+        # The desk lets a lead list sixteen and the prompt used to ask for ten, so six
+        # blanks came back on every single photo of that shelf.
+        self.as_lead.patch(f'/api/v1/catalog/categories/{self.oil.pk}/', {'fields': [
+            {'key': f'detail_{index}'} for index in range(MAX_FIELDS_PER_WORD)
+        ]}, format='json')
+        seen = {}
+
+        def fake(image, words):
+            seen['words'] = words
+            return []
+
+        from apps.core.assistant import MAX_CATALOG_FIELDS_PER_WORD, _catalog_words_hint
+        self.assertEqual(MAX_CATALOG_FIELDS_PER_WORD, MAX_FIELDS_PER_WORD)
+        oil = next(word for word in prompt_words(offered_words(self.lead, 'food'))
+                   if word['name'] == 'Cooking Oil')
+        self.assertEqual(len(oil['fields']), MAX_FIELDS_PER_WORD)
+        self.assertIn('detail_15', _catalog_words_hint([oil]))
+        with patch('api.v1.views.products.extract_catalog_products', fake):
+            self.as_typist.post(self.url, {'image': 'data:image/jpeg;base64,AAAA',
+                                           'section': 'food'}, format='json')
+        filed = next(word for word in seen['words'] if word['name'] == 'Cooking Oil')
+        self.assertEqual([field['key'] for field in filed['fields']][-1], 'detail_15')
 
     def test_a_read_row_lands_on_the_listed_shelf_with_its_details_filled(self):
         answer = self.oil_answer(attributes={
@@ -886,7 +1067,10 @@ class AiDraftTests(CurationApiTests):
         row = MasterProduct.objects.get(pk=response.data['id'])
         self.assertEqual(row.review_status, 'pending')
         self.assertFalse(row.is_active)
-        self.assertEqual(row.attributes, {'volume': '5L', 'pack_type': 'Bottle'})
+        # ``volume`` is a measure on this shelf, so the answer is stored with the unit
+        # spelled the way the till spells it: "5L", "5 l" and "5 litres" from three
+        # typists become one fact the shop can group by. Nothing is dropped or refused.
+        self.assertEqual(row.attributes, {'volume': '5 litre', 'pack_type': 'Bottle'})
 
     def test_an_upstream_failure_is_passed_through_as_the_real_status(self):
         with patch('api.v1.views.products.extract_catalog_products',

@@ -401,7 +401,10 @@ def extract_product_list(image, category_hints=None):
 #: How many catalogue words one extraction request may offer the model. Every word
 #: drags its field list into the prompt, so this is the cost ceiling, not a UI limit.
 MAX_CATALOG_WORDS = 60
-MAX_CATALOG_FIELDS_PER_WORD = 10
+#: The same ceiling the desk itself enforces, deliberately: cut the list shorter here and a
+#: shelf that asks for sixteen details is only ever photographed against ten, and the typist
+#: pays for the six blanks instead of the model reading them off the carton.
+MAX_CATALOG_FIELDS_PER_WORD = 16
 #: A catalogue row describes a product, so it carries more detail than a shop's own
 #: quick entry — but a form with forty boxes is a form nobody finishes.
 MAX_CATALOG_ATTRIBUTES = 14
@@ -419,9 +422,48 @@ For each DISTINCT product:
 - category: exactly one of the listed categories, copied verbatim; "" when none of them fits.
 - attributes: ONLY the keys listed for that category, and only values you can read off the
   packaging or take from the model name. Omit a key rather than guessing it.
+- Answer each attribute in the shape shown beside its key: a number where it says number, one
+  of the words inside [square brackets], a date as YYYY-MM-DD. Keep the packaging's own wording
+  where a key has no shape, and write the unit as printed (5L, 500ml, 2 kg) rather than spelling
+  it out.
 
 Never invent anything. Do not return prices, quantities in stock, or specifications that are
 not readable. Order the most prominent product first. If the image holds no products, return {"products": []}."""
+
+
+def _field_ask(field) -> str:
+    """How one detail is worded to a photo reader.
+
+    A bare key invites any answer the model can think of, which is how one shelf ends up
+    holding "5L", "5 litres" and "five" as three different products. Only the shapes that
+    change what should come back cost words: a plain text detail still prints as its key,
+    because this block is repeated for sixty shelves on every photo.
+    """
+    if not isinstance(field, dict):
+        return str(field or '').strip()
+    key = str(field.get('key') or '').strip()
+    if not key:
+        return ''
+    options = [str(option).strip() for option in (field.get('options') or []) if str(option).strip()]
+    if options:
+        return f'{key} [{"|".join(options)}]'
+    kind = field.get('type') or 'text'
+    # The example carries the unit the lead declared, because a shape stated in the wrong
+    # unit is worse than no shape: it is an instruction to answer in litres about a weight.
+    suffix = {
+        'number': 'number only',
+        'unit': 'unit of measure, e.g. kg',
+        'measure': (f'number with its unit, e.g. 5 {field["unit"]}'
+                    if field.get('unit') else 'number with the unit printed on it'),
+        'yesno': 'yes or no',
+        'date': 'date as YYYY-MM-DD',
+    }.get(kind, '')
+    hint = str(field.get('hint') or '').strip()
+    if kind == 'text':
+        suffix = hint
+    elif hint:
+        suffix = f'{suffix}; {hint}'
+    return f'{key} ({suffix})' if suffix else key
 
 
 def _catalog_words_hint(words):
@@ -432,8 +474,8 @@ def _catalog_words_hint(words):
         if not name:
             continue
         label = name if not word.get('sw') else f'{name} ({word["sw"]})'
-        keys = [str(key).strip() for key in (word.get('fields') or []) if str(key).strip()]
-        lines.append(f'- {label}: ' + (', '.join(keys[:MAX_CATALOG_FIELDS_PER_WORD]) or 'no extra details'))
+        asks = [ask for ask in (_field_ask(field) for field in (word.get('fields') or [])) if ask]
+        lines.append(f'- {label}: ' + (', '.join(asks[:MAX_CATALOG_FIELDS_PER_WORD]) or 'no extra details'))
     if not lines:
         return ''
     return '\n\nAllowed categories, and the details each one needs:\n' + '\n'.join(lines)

@@ -18,6 +18,7 @@ are copied verbatim onto the merchant's own product row when a shop taps a
 catalogue row in; the Swahili and English labels here are what people read.
 """
 import re
+from datetime import datetime
 
 #: A word with more than this many details is a form nobody finishes typing.
 MAX_FIELDS_PER_WORD = 16
@@ -28,11 +29,11 @@ LABEL_MAX = 60
 #: a typist told to fill six "required" details starts inventing values to clear it.
 REQUIRED_MAX_PER_WORD = 3
 
-#: What shape an answer takes. Six, because each one buys something specific and
-#: nothing else: a keyboard on a phone (`number`), a unit beside the box (`measure`),
-#: a list to tap instead of spell (`choice`), yes/no stored as one word instead of
-#: four (`yesno`), a calendar (`date`). `text` is the honest remainder.
-FIELD_TYPES = ('text', 'measure', 'number', 'choice', 'yesno', 'date')
+#: What shape an answer takes. Each one buys something specific and nothing else: a
+#: keyboard on a phone (`number`, `date`), a unit beside the box (`measure`), the till's
+#: own unit list (`unit`), yes/no stored as one word instead of four (`yesno`), a list to
+#: tap rather than spell (`choice`). `text` is the honest remainder.
+FIELD_TYPES = ('text', 'measure', 'number', 'unit', 'choice', 'yesno', 'date')
 
 #: A picker a lead cannot scan on a phone is a picker nobody uses, and a photo reader
 #: shown twenty spellings returns none of them.
@@ -41,8 +42,22 @@ OPTION_MAX = 40
 HINT_MAX = 90
 
 
-def _field(key: str, sw: str, en: str, required: bool = False) -> dict:
-    return {'key': key, 'sw': sw, 'en': en, 'required': required}
+def _field(key: str, sw: str, en: str, required: bool = False, type: str = 'text',
+           unit: str = '', options: tuple = (), hint: str = '') -> dict:
+    """One detail a shelf asks for, with the shape that makes it answerable on a phone.
+
+    A value typed in this file is not trusted more than one a lead types in the desk: the
+    whole list passes through :func:`normalize_fields`, so a mistake here degrades to a
+    text box exactly like a mistake there does.
+    """
+    field = {'key': key, 'sw': sw, 'en': en, 'required': required, 'type': type}
+    if unit:
+        field['unit'] = unit
+    if options:
+        field['options'] = list(options)
+    if hint:
+        field['hint'] = hint
+    return field
 
 
 def _bounded(value, limit: int) -> str:
@@ -53,10 +68,11 @@ def _bounded(value, limit: int) -> str:
 #: What a vertical asks when one of its words has no list of its own.
 SECTION_FIELDS = {
     'food': [
-        _field('pack_size', 'Ukubwa wa Kifurushi', 'Pack size'),
-        _field('weight', 'Uzito', 'Weight'),
-        _field('unit', 'Kipimo', 'Unit'),
-        _field('shelf_life', 'Muda wa Kuhifadhi', 'Shelf life'),
+        _field('pack_size', 'Ukubwa wa Kifurushi', 'Pack size',
+               hint='e.g. 500 g, 6 pack, 1 carton'),
+        _field('weight', 'Uzito', 'Weight', type='measure', unit='kg'),
+        _field('unit', 'Kipimo', 'Unit', type='unit'),
+        _field('shelf_life', 'Muda wa Kuhifadhi', 'Shelf life', hint='e.g. 6 months'),
         _field('flavour', 'Ladha', 'Flavour'),
     ],
     'electronics': [
@@ -67,9 +83,12 @@ SECTION_FIELDS = {
         _field('colour', 'Rangi', 'Colour'),
     ],
     'fashion': [
-        _field('size', 'Saizi', 'Size', True),
+        _field('size', 'Saizi', 'Size', True, hint='e.g. M, 42, One size'),
         _field('colour', 'Rangi', 'Colour'),
-        _field('condition', 'Hali', 'Condition'),
+        # The picker's words are the ones the till filters on, so a typist answering in
+        # Swahili still lands on the same row as one answering in English.
+        _field('condition', 'Hali', 'Condition', type='choice',
+               options=('Mpya', 'Mitumba', 'Refurbished'), hint='Mpya / Mitumba'),
         _field('material', 'Nyenzo', 'Material'),
         _field('fits', 'Infaa kwa', 'Fits'),
     ],
@@ -132,32 +151,39 @@ SECTION_FIELDS = {
 WORD_FIELDS = {
     'electronics': {
         'Smartphones': [
-            _field('storage', 'Hifadhi', 'Storage', True),
-            _field('ram', 'Ram', 'RAM', True),
-            _field('screen', 'Skrini', 'Screen size'),
-            _field('battery', 'Betri', 'Battery'),
-            _field('camera', 'Kamera', 'Camera'),
-            _field('network', 'Mtandao', 'Network'),
+            # The examples are not decoration: a photo reader given only the key answers
+            # "8", and two shops then hold "8" and "8 GB" as different facts.
+            _field('storage', 'Hifadhi', 'Storage', True, hint='e.g. 128 GB'),
+            _field('ram', 'Ram', 'RAM', True, hint='e.g. 8 GB'),
+            _field('screen', 'Skrini', 'Screen size', hint='e.g. 6.7 inches'),
+            _field('battery', 'Betri', 'Battery', hint='e.g. 5000 mAh'),
+            _field('camera', 'Kamera', 'Camera', hint='e.g. 50 MP'),
+            _field('network', 'Mtandao', 'Network', type='choice',
+                   options=('2G', '3G', '4G', '5G')),
         ],
         'Feature Phones': [
-            _field('battery', 'Betri', 'Battery'),
-            _field('network', 'Mtandao', 'Network'),
-            _field('sim_slots', 'Slots za SIM', 'SIM slots'),
-            _field('screen', 'Skrini', 'Screen size'),
+            _field('battery', 'Betri', 'Battery', hint='e.g. 2000 mAh'),
+            _field('network', 'Mtandao', 'Network', type='choice',
+                   options=('2G', '3G', '4G', '5G')),
+            _field('sim_slots', 'Slots za SIM', 'SIM slots', type='number',
+                   hint='1 or 2 — Dual SIM means 2'),
+            _field('screen', 'Skrini', 'Screen size', hint='e.g. 2.4 inches'),
         ],
         'Tablets': [
-            _field('storage', 'Hifadhi', 'Storage', True),
-            _field('ram', 'Ram', 'RAM'),
-            _field('screen', 'Skrini', 'Screen size'),
-            _field('battery', 'Betri', 'Battery'),
-            _field('connectivity', 'Muunganisho', 'Connectivity'),
+            _field('storage', 'Hifadhi', 'Storage', True, hint='e.g. 64 GB'),
+            _field('ram', 'Ram', 'RAM', hint='e.g. 4 GB'),
+            _field('screen', 'Skrini', 'Screen size', hint='e.g. 11 inches'),
+            _field('battery', 'Betri', 'Battery', hint='e.g. 7000 mAh'),
+            _field('connectivity', 'Muunganisho', 'Connectivity',
+                   hint='e.g. WiFi only, or WiFi + 4G'),
         ],
         'Laptops': [
-            _field('processor', 'Kichakataji', 'Processor', True),
-            _field('ram', 'Ram', 'RAM', True),
-            _field('storage', 'Hifadhi', 'Storage'),
-            _field('screen', 'Skrini', 'Screen size'),
-            _field('graphics', 'Kadi ya Picha', 'Graphics'),
+            _field('processor', 'Kichakataji', 'Processor', True,
+                   hint='e.g. Intel Core i5 12th gen'),
+            _field('ram', 'Ram', 'RAM', True, hint='e.g. 16 GB'),
+            _field('storage', 'Hifadhi', 'Storage', hint='e.g. 512 GB SSD'),
+            _field('screen', 'Skrini', 'Screen size', hint='e.g. 15.6 inches'),
+            _field('graphics', 'Kadi ya Picha', 'Graphics', hint='e.g. RTX 3050'),
         ],
         'Chargers & Cables': [
             _field('output', 'Nguvu ya Kutoa', 'Output (watts)'),
@@ -223,63 +249,121 @@ WORD_FIELDS = {
     },
     'food': {
         'Fresh Food': [
-            _field('unit', 'Kipimo', 'Unit', True),
-            _field('weight', 'Uzito', 'Weight'),
+            # Sold by the piece in one shop and the kilo in the next, which is the whole
+            # reason this one is a picker over the till's own units instead of a text box.
+            _field('unit', 'Kipimo', 'Unit', True, type='unit'),
+            _field('weight', 'Uzito', 'Weight', type='measure', unit='kg'),
             _field('origin', 'Chimbuko', 'Origin'),
-            _field('shelf_life', 'Muda wa Kuhifadhi', 'Shelf life'),
+            _field('shelf_life', 'Muda wa Kuhifadhi', 'Shelf life', hint='e.g. 3 days'),
         ],
         'Packaged Food': [
-            _field('weight', 'Uzito', 'Weight', True),
-            _field('pack_count', 'Idadi Kwa Kifurushi', 'Pack count'),
-            _field('shelf_life', 'Muda wa Kuhifadhi', 'Shelf life'),
+            _field('weight', 'Uzito', 'Weight', True, type='measure', unit='kg'),
+            _field('pack_count', 'Idadi Kwa Kifurushi', 'Pack count', type='number',
+                   hint='pieces inside one carton'),
+            _field('shelf_life', 'Muda wa Kuhifadhi', 'Shelf life', hint='e.g. 12 months'),
             _field('flavour', 'Ladha', 'Flavour'),
         ],
         'Beverages': [
-            _field('volume', 'Kiasi (ml/l)', 'Volume', True),
-            _field('pack_count', 'Idadi Kwa Kifurushi', 'Pack count'),
+            _field('volume', 'Kiasi (ml/l)', 'Volume', True, type='measure', unit='litre',
+                   hint='bottles hold 300 ml, 500 ml, 1 litre'),
+            _field('pack_count', 'Idadi Kwa Kifurushi', 'Pack count', type='number',
+                   hint='bottles or cans per carton'),
             _field('flavour', 'Ladha', 'Flavour'),
         ],
         'Water & Soft Drinks': [
-            _field('volume', 'Kiasi (ml/l)', 'Volume', True),
-            _field('pack_count', 'Idadi Kwa Kifurushi', 'Pack count'),
+            _field('volume', 'Kiasi (ml/l)', 'Volume', True, type='measure', unit='litre',
+                   hint='e.g. 500 for a bottle, 20 for a dispenser'),
+            _field('pack_count', 'Idadi Kwa Kifurushi', 'Pack count', type='number',
+                   hint='bottles or cans per carton'),
         ],
         'Snacks': [
-            _field('weight', 'Uzito', 'Weight'),
-            _field('pack_count', 'Idadi Kwa Kifurushi', 'Pack count'),
+            _field('weight', 'Uzito', 'Weight', type='measure', unit='g'),
+            _field('pack_count', 'Idadi Kwa Kifurushi', 'Pack count', type='number'),
             _field('flavour', 'Ladha', 'Flavour'),
         ],
         'Meat & Fish': [
-            _field('weight', 'Uzito', 'Weight', True),
-            _field('cut', 'Aina ya Katakata', 'Cut'),
-            _field('storage', 'Hifadhi', 'Storage'),
+            _field('weight', 'Uzito', 'Weight', True, type='measure', unit='kg',
+                   hint='per piece if sold that way'),
+            _field('cut', 'Aina ya Katakata', 'Cut', hint='e.g. fillet, mince, whole'),
+            _field('storage', 'Hifadhi', 'Storage', hint='fresh, or frozen?'),
         ],
         'Dairy': [
-            _field('volume', 'Kiasi (ml/l)', 'Volume', True),
-            _field('fat_content', 'Mafuta Ndani', 'Fat content'),
-            _field('shelf_life', 'Muda wa Kuhifadhi', 'Shelf life'),
+            _field('volume', 'Kiasi (ml/l)', 'Volume', True, type='measure', unit='litre',
+                   hint='e.g. 500 ml, 1 litre'),
+            _field('fat_content', 'Mafuta Ndani', 'Fat content', hint='e.g. 3.5%'),
+            _field('shelf_life', 'Muda wa Kuhifadhi', 'Shelf life', hint='e.g. 5 days'),
         ],
         'Cooking Oil': [
-            _field('volume', 'Kiasi (ml/l)', 'Volume', True),
-            _field('pack_type', 'Aina ya Kifurushi', 'Pack type'),
-            _field('shelf_life', 'Muda wa Kuhifadhi', 'Shelf life'),
+            _field('volume', 'Kiasi (ml/l)', 'Volume', True, type='measure', unit='litre',
+                   hint='e.g. 5 litre, or 200 ml sachet'),
+            _field('pack_type', 'Aina ya Kifurushi', 'Pack type',
+                   hint='e.g. bottle, sachet, jerrycan'),
+            _field('shelf_life', 'Muda wa Kuhifadhi', 'Shelf life', hint='e.g. 18 months'),
         ],
         'Spices': [
-            _field('weight', 'Uzito', 'Weight', True),
-            _field('pack_type', 'Aina ya Kifurushi', 'Pack type'),
-            _field('heat_level', 'Ukali', 'Heat level'),
+            _field('weight', 'Uzito', 'Weight', True, type='measure', unit='g'),
+            _field('pack_type', 'Aina ya Kifurushi', 'Pack type',
+                   hint='e.g. sachet, tin, loose'),
+            _field('heat_level', 'Ukali', 'Heat level', hint='e.g. mild, hot'),
         ],
         'Bread & Cakes': [
-            _field('pack_count', 'Idadi Kwa Kifurushi', 'Units per pack'),
-            _field('weight', 'Uzito', 'Weight'),
-            _field('shelf_life', 'Muda wa Kuhifadhi', 'Shelf life'),
+            _field('pack_count', 'Idadi Kwa Kifurushi', 'Units per pack', type='number'),
+            _field('weight', 'Uzito', 'Weight', type='measure', unit='g'),
+            _field('shelf_life', 'Muda wa Kuhifadhi', 'Shelf life', hint='e.g. 2 days'),
         ],
         'Sugar & Salt': [
-            _field('weight', 'Uzito', 'Weight', True),
-            _field('pack_type', 'Aina ya Kifurushi', 'Pack type'),
+            _field('weight', 'Uzito', 'Weight', True, type='measure', unit='kg'),
+            _field('pack_type', 'Aina ya Kifurushi', 'Pack type',
+                   hint='e.g. sachet, 1 kg pack'),
         ],
         'Restaurants & Takeaway': [
-            _field('servings', 'Inatosha Watu', 'Servings'),
+            _field('servings', 'Inatosha Watu', 'Servings', type='number'),
             _field('portion_size', 'Ukubwa wa Sahani', 'Portion size'),
+        ],
+    },
+    # Clothing and footwear share one problem the vertical default cannot answer on its
+    # own: a child's size is an age, a man's is a chest measurement, a shoe's is a number,
+    # and one "Size" box gets all three typed the same way. So each word names its own
+    # example, which is what a shopper then filters a shelf by.
+    'fashion': {
+        'Men Clothing': [
+            _field('size', 'Saizi', 'Size', True, hint='e.g. M, L, XL, 34'),
+            _field('colour', 'Rangi', 'Colour'),
+            _field('condition', 'Hali', 'Condition', type='choice',
+                   options=('Mpya', 'Mitumba', 'Refurbished'), hint='Mpya / Mitumba'),
+            _field('material', 'Nyenzo', 'Material', hint='e.g. cotton, polyester'),
+            _field('fits', 'Infaa kwa', 'Fits', hint='e.g. chest 38 inches'),
+        ],
+        'Women Clothing': [
+            _field('size', 'Saizi', 'Size', True, hint='e.g. S, M, L, UK 12'),
+            _field('colour', 'Rangi', 'Colour'),
+            _field('condition', 'Hali', 'Condition', type='choice',
+                   options=('Mpya', 'Mitumba', 'Refurbished'), hint='Mpya / Mitumba'),
+            _field('material', 'Nyenzo', 'Material', hint='e.g. cotton, chiffon'),
+            _field('fits', 'Infaa kwa', 'Fits', hint='e.g. bust 36 inches'),
+        ],
+        'Children Clothing': [
+            _field('size', 'Saizi', 'Size', True, hint='e.g. 2 yrs, 6 yrs, 12 yrs'),
+            _field('colour', 'Rangi', 'Colour'),
+            _field('condition', 'Hali', 'Condition', type='choice',
+                   options=('Mpya', 'Mitumba', 'Refurbished'), hint='Mpya / Mitumba'),
+            _field('material', 'Nyenzo', 'Material', hint='e.g. cotton, fleece'),
+            _field('age_range', 'Umri', 'Age range', hint='e.g. 2-4 years'),
+        ],
+        'Undergarments': [
+            _field('size', 'Saizi', 'Size', True, hint='e.g. 34B, M, 5'),
+            _field('pack_count', 'Idadi Kwa Kifurushi', 'Units per pack', type='number',
+                   hint='sold in packs of 3, 5, 10'),
+            _field('colour', 'Rangi', 'Colour'),
+            _field('material', 'Nyenzo', 'Material', hint='e.g. cotton, nylon'),
+        ],
+        'Shoes': [
+            _field('size', 'Saizi', 'Size', True, hint='e.g. 42, 43, Kids 30'),
+            _field('colour', 'Rangi', 'Colour'),
+            _field('condition', 'Hali', 'Condition', type='choice',
+                   options=('Mpya', 'Mitumba', 'Refurbished'), hint='Mpya / Mitumba'),
+            _field('material', 'Nyenzo', 'Material', hint='e.g. leather, canvas'),
+            _field('fits', 'Infaa kwa', 'Fits', hint='e.g. men, women, school'),
         ],
     },
 }
@@ -440,6 +524,116 @@ COLUMN_CLEANERS = {
     'unit': normalize_unit,
     'condition': normalize_condition,
 }
+
+#: The same vocabularies, applied to what a typist stores *inside* the row. Worth the
+#: duplication: a shelf that files "Mitumba" in its details and "used" in its column
+#: leaves the till filtering on one and the spec box showing the other.
+ANSWER_CLEANERS = {
+    'unit': normalize_unit,
+    'kipimo': normalize_unit,
+    'condition': normalize_condition,
+    'hali': normalize_condition,
+}
+
+#: Counts a carton states in words. ``sim_slots`` is the one that matters: the packaging
+#: says "Dual SIM", and the POS already counts such a handset as one device with two slots.
+COUNT_WORDS = {'single': '1', 'one': '1', 'dual': '2', 'double': '2', 'twin': '2',
+               'triple': '3'}
+_YES_WORDS = {'yes', 'y', 'true', '1', 'ndiyo', 'iyo', 'ee', 'loe', 'available', 'ina'}
+_NO_WORDS = {'no', 'n', 'false', '0', 'hapana', 'tea', 'thea', 'lo', 'none', 'haveno'}
+
+_COUNT = re.compile(r'\d+(?:[.,]\d+)?')
+#: Day-first, because that is how the invoices and cartons here are printed; a
+#: month-first date would silently move an expiry by up to eleven months.
+DATE_FORMATS = ('%Y-%m-%d', '%d/%m/%Y', '%d-%m-%Y', '%d.%m.%Y', '%d/%m/%y',
+                '%d %B %Y', '%d %b %Y', '%d %B %y', '%d %b %y')
+
+
+def _as_yesno(text: str) -> str:
+    head = re.split(r'[\s\-/,(]+', text.lower(), maxsplit=1)[0]
+    if text.lower() in _YES_WORDS or head in _YES_WORDS:
+        return 'yes'
+    if text.lower() in _NO_WORDS or head in _NO_WORDS:
+        return 'no'
+    return ''
+
+
+def _as_count(text: str) -> str:
+    """The number a phrase is carrying, or the small English/Swahili words that mean one."""
+    found = _COUNT.search(text)
+    if found:
+        return found.group().replace(',', '.')
+    return COUNT_WORDS.get(re.split(r'[\s\-/,(]+', text.lower(), maxsplit=1)[0], '')
+
+
+def _as_date(text: str) -> str:
+    for shape in DATE_FORMATS:
+        try:
+            return datetime.strptime(text.lower().replace('  ', ' '), shape).date().isoformat()
+        except ValueError:
+            continue
+    return ''
+
+
+def _as_measure(text: str) -> str:
+    """"5 litres" -> "5 litre": the count, then the unit spelled the way the till spells it."""
+    found = _COUNT.search(text)
+    if not found:
+        return ''
+    unit = normalize_unit(text[found.end():])
+    if unit not in UNIT_CHOICES:
+        return ''
+    return f'{found.group().replace(",", ".")} {unit}'
+
+
+def shaped_answer(field, raw):
+    """One answer, brought onto the shape its detail asked for — or kept as typed.
+
+    Never empty and never refused. A typist told their own carton is invalid does not
+    argue with the form, they type what the form wants, and the shelf then holds a
+    number that is not true. So an answer this code cannot read survives in their words
+    for a lead to see, which is the same bargain the required-flag already makes.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+        return str(raw)
+    text = ' '.join(str(raw).split())
+    if not text:
+        return ''
+    key = str(field.get('key') or '').strip().lower()
+    cleaner = ANSWER_CLEANERS.get(key)
+    if cleaner is not None:
+        return cleaner(text) or text
+    kind = field.get('type') or 'text'
+    if kind == 'number':
+        return _as_count(text) or text
+    if kind == 'unit':
+        return normalize_unit(text) or text
+    if kind == 'yesno':
+        return _as_yesno(text) or text
+    if kind == 'date':
+        return _as_date(text) or text
+    if kind == 'measure':
+        return _as_measure(text) or text
+    return text
+
+
+def coerce_answers(fields, attributes) -> dict:
+    """A filed row's details, each one fitted to the shape the shelf asked for.
+
+    Called where a curator's typing becomes a catalogue row, so the thousand shops that
+    inherit it get one vocabulary rather than eleven spellings of the same fact. Keys the
+    word never asked about are left exactly as they arrive: they are the typist's own
+    finding, not this list's business.
+    """
+    if not isinstance(attributes, dict) or not fields:
+        return dict(attributes) if isinstance(attributes, dict) else {}
+    wanted = {str(field.get('key') or '').strip().lower(): field
+              for field in fields if isinstance(field, dict)}
+    answers = {}
+    for key, value in attributes.items():
+        field = wanted.get(str(key).strip().lower())
+        answers[key] = shaped_answer(field, value) if field is not None else value
+    return answers
 
 
 def product_columns_from_specs(attributes) -> dict:

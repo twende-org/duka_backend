@@ -51,8 +51,13 @@ def offered_words(user, section_key: str = ''):
 
 
 def prompt_words(words):
-    """The shape :func:`apps.core.assistant.extract_catalog_products` asks for."""
-    return [{'name': word['name'], 'sw': word['sw'], 'fields': [f['key'] for f in word['fields']]}
+    """The shape :func:`apps.core.assistant.extract_catalog_products` asks for.
+
+    The whole field spec travels, not just its key: a reader that is told ``volume`` wants
+    an answer shaped like a measure reads "5L" off a carton, while one told only the word
+    ``volume`` is free to answer "five litres" — and the catalogue then holds both.
+    """
+    return [{'name': word['name'], 'sw': word['sw'], 'fields': word['fields']}
             for word in words]
 
 

@@ -8,7 +8,7 @@ from apps.shops.models import Shop, Branch
 from apps.core.catalog_policy import can_write_section
 # pyrefly: ignore [missing-import]
 from apps.products.services import catalog_barcode_clash, catalog_name_clash
-from apps.products.catalog_fields import variant_hint
+from apps.products.catalog_fields import coerce_answers, fields_of, variant_hint
 from apps.core.legacy import LegacyPrimaryKeyRelatedField, app_id
 from django.contrib.auth import get_user_model
 from django.utils.text import slugify
@@ -473,6 +473,7 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
         attrs = super().validate(attrs)
         instance = self.instance
         pick = attrs.pop('category', None)
+        listed = None
         if pick is None:
             # An edit that leaves the category alone keeps the row in its own
             # vertical; a new row has no vertical until a word is picked.
@@ -507,8 +508,30 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
             attrs['category_name'] = listed.name
             attrs['section'] = listed.section
             attrs['niche'] = listed.section.key
+        # Only an answer the caller actually sent gets shaped. A PATCH that renames a row
+        # without resending its details would otherwise hand back an empty dict and wipe the
+        # shelf's own answers — the one edit a typist makes most often.
+        answers = attrs.get('attributes')
+        if isinstance(answers, dict) and answers:
+            attrs['attributes'] = coerce_answers(
+                fields_of(self._word_behind(attrs, instance, listed)), answers)
         self._reject_duplicate(attrs, instance)
         return attrs
+
+    def _word_behind(self, attrs, instance, listed):
+        """The shelf word whose details list the answers are being filed against.
+
+        A re-edit that leaves the pick alone still owes the same shaping, or the row ends
+        up half-canonical: filed "used" last month, "Mitumba" again today.
+        """
+        if listed is not None:
+            return listed
+        name = (attrs.get('category_name') or getattr(instance, 'category_name', '') or '')
+        section_id = attrs.get('section_id') or getattr(instance, 'section_id', None)
+        if not name:
+            return None
+        return CatalogCategory.objects.filter(
+            section_id=section_id, name__iexact=name.strip(), is_active=True).first()
 
     def _reject_duplicate(self, attrs, instance):
         """The same product under another spelling, or a code already on the shelf.

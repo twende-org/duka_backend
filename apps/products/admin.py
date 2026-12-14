@@ -8,7 +8,7 @@ from apps.products.models import (
 # pyrefly: ignore [missing-import]
 from apps.products.services import catalog_barcode_clash, catalog_name_clash
 # pyrefly: ignore [missing-import]
-from apps.products.catalog_fields import variant_hint
+from apps.products.catalog_fields import coerce_answers, fields_of, variant_hint
 
 
 @admin.register(CatalogSection)
@@ -127,6 +127,13 @@ class MasterProductAdminForm(forms.ModelForm):
         for field in ('name', 'brand'):
             if cleaned.get(field):
                 cleaned[field] = ' '.join(str(cleaned[field]).split())
+
+        # Same reasoning as the answers shaping: a row filed from here is still the row a
+        # thousand shops tap in, so it cannot be allowed to hold a spelling the till has
+        # no filter for.
+        if 'attributes' in cleaned:
+            cleaned['attributes'] = coerce_answers(
+                fields_of(category), cleaned.get('attributes') or {})
 
         name = (cleaned.get('name') or '').strip()
         if name:

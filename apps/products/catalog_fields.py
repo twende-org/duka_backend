@@ -17,6 +17,7 @@ Keys are stable english identifiers (``storage``, not ``Hifadhi``) because they
 are copied verbatim onto the merchant's own product row when a shop taps a
 catalogue row in; the Swahili and English labels here are what people read.
 """
+import re
 
 #: A word with more than this many details is a form nobody finishes typing.
 MAX_FIELDS_PER_WORD = 16
@@ -51,6 +52,7 @@ SECTION_FIELDS = {
     'fashion': [
         _field('size', 'Saizi', 'Size', True),
         _field('colour', 'Rangi', 'Colour'),
+        _field('condition', 'Hali', 'Condition'),
         _field('material', 'Nyenzo', 'Material'),
         _field('fits', 'Infaa kwa', 'Fits'),
     ],
@@ -304,16 +306,123 @@ def value_for_key(fields: dict, key: str) -> str:
     return ''
 
 
+#: The units a merchant's own product form offers — the same fourteen in
+#: ``src/lib/units.ts``. Writing anything outside this list is a trap, not a freedom: the
+#: form renders an unknown unit as a blank dropdown, so the shop's next save silently
+#: clears the column. Two spellings of one thing ("Kilo" typed at the desk, "kg" read off
+#: a carton) is also how a shop ends up stocking the same oil as two separate products.
+UNIT_CHOICES = (
+    'pcs', 'kg', 'g', 'litre', 'ml', 'box', 'pack', 'metre',
+    'dozen', 'pair', 'set', 'roll', 'bag', 'ctn',
+)
+
+#: Free text a typist or the photo reader produces, onto :data:`UNIT_CHOICES`. The english
+#: half mirrors the client's own map so the two doors cannot drift; the swahili half is
+#: what the desk actually hears. ``box`` and ``ctn`` stay apart because a "boksi" and a
+#: carton are not the same quantity, and a word outside the list is kept exactly as typed
+#: rather than guessed into the nearest match — inventing a unit is worse than carrying
+#: the typist's own word.
+UNIT_SYNONYMS = {
+    'piece': 'pcs', 'pieces': 'pcs', 'each': 'pcs', 'item': 'pcs', 'items': 'pcs',
+    'units': 'pcs', 'pc': 'pcs', 'kitu': 'pcs', 'vitu': 'pcs',
+    'kipande': 'pcs', 'vipande': 'pcs',
+    'kilo': 'kg', 'kilos': 'kg', 'kgs': 'kg', 'kilog': 'kg',
+    'kilogram': 'kg', 'kilograms': 'kg', 'kilogramu': 'kg',
+    'gram': 'g', 'grams': 'g', 'gramm': 'g', 'grammes': 'g', 'gramu': 'g', 'gm': 'g',
+    'l': 'litre', 'ltr': 'litre', 'liter': 'litre', 'liters': 'litre',
+    'lita': 'litre', 'litas': 'litre', 'litro': 'litre', 'malita': 'litre',
+    'ml': 'ml', 'millilitre': 'ml', 'millilitres': 'ml', 'milliliter': 'ml',
+    'milliliters': 'ml', 'mililita': 'ml', 'kililita': 'ml',
+    'bx': 'box', 'boksi': 'box', 'maboksi': 'box',
+    'pkt': 'pack', 'pkts': 'pack', 'packs': 'pack', 'packet': 'pack',
+    'pakiti': 'pack', 'mapakiti': 'pack',
+    'm': 'metre', 'meter': 'metre', 'meters': 'metre', 'metres': 'metre', 'mita': 'metre',
+    'dz': 'dozen', 'dozens': 'dozen', 'dosini': 'dozen',
+    'pr': 'pair', 'pairs': 'pair', 'jofta': 'pair', 'joft': 'pair',
+    'sets': 'set', 'seti': 'set',
+    'rolls': 'roll', 'rulo': 'roll',
+    'bags': 'bag', 'sako': 'bag', 'mfuko': 'bag', 'mifuko': 'bag',
+    'ctns': 'ctn', 'crt': 'ctn', 'carton': 'ctn', 'cartons': 'ctn',
+    'katoni': 'ctn', 'kartoni': 'ctn', 'karati': 'ctn',
+    'makartani': 'ctn', 'makartoni': 'ctn', 'makatoni': 'ctn',
+}
+
+#: How a shelf is graded, onto the choices ``Product.condition`` actually offers.
+#: Kept separate from :data:`UNIT_SYNONYMS` because an unmapped condition is refused,
+#: not preserved: the column drives a storefront filter and a POS badge, so a free-text
+#: "Nzuri sana" would list a product no filter can ever find.
+CONDITION_WORDS = {
+    'new': 'new', 'mpya': 'new', 'mipya': 'new', 'unused': 'new', 'fresh': 'new',
+    'used': 'used', 'mitumba': 'used', 'second hand': 'used', 'pre owned': 'used',
+    'refurbished': 'refurbished', 'refurb': 'refurbished', 'reconditioned': 'refurbished',
+    'rental': 'rental', 'kodi': 'rental',
+    'digital': 'digital', 'service': 'service', 'huduma': 'service',
+}
+
+_LEADING_COUNT = re.compile(r'^\d+(?:[.,]\d+)?\s*')
+_HAS_LETTER = re.compile(r'[a-z]')
+
+
+def _phrase(value) -> str:
+    return ' '.join(str(value).split()).strip(' .,;:/()')
+
+
+def normalize_unit(value) -> str:
+    """One of :data:`UNIT_CHOICES`, or the typist's own word when nothing matches.
+
+    A leading count is stripped first: "5 litre" answers *how much is in it*, which is the
+    pack-size field's business, while the unit the till sells by is "litre". The lookup
+    order is the client's (:file:`matchUnitByName`) — exact, then a plural, then synonyms —
+    so the two doors resolve a word the same way.
+    """
+    text = _phrase(value)
+    if not text:
+        return ''
+    key = _LEADING_COUNT.sub('', text.lower()).strip(' .,;:/')
+    if not _HAS_LETTER.search(key):
+        return ''
+    if key in UNIT_CHOICES:
+        return key
+    singular = key[:-1] if key.endswith('s') and not key.endswith('ss') else key
+    if singular in UNIT_CHOICES:
+        return singular
+    return UNIT_SYNONYMS.get(key) or UNIT_SYNONYMS.get(singular) or text
+
+
+def normalize_condition(value) -> str:
+    """One of the model's own condition choices, or '' when the answer is not one."""
+    text = _phrase(value).lower()
+    if not text:
+        return ''
+    if text in CONDITION_WORDS:
+        return CONDITION_WORDS[text]
+    head = re.split(r'[\s\-/,(]+', text, maxsplit=1)[0]
+    return CONDITION_WORDS.get(head, '')
+
+
 #: A typist answering "Saizi: UK8" is naming the thing a merchant stocks by size, so the
 #: answer has to reach ``Product.size`` — the column the POS, the labels and the filters
 #: read — and not sit only in the spec box. Keys are matched exactly on purpose:
 #: ``pack_size`` on a medicine shelf means "12 kwa kartoni", which is not a size.
+#: Swahili headings ride alongside the english key so a word configured by hand
+#: ("Kipimo") fills the same column as the default list's ("unit").
 SPEC_PRODUCT_COLUMNS = (
     ('size', 'size'),
     ('colour', 'color'),
     ('color', 'color'),
     ('weight', 'weight'),
+    ('unit', 'unit'),
+    ('kipimo', 'unit'),
+    ('condition', 'condition'),
+    ('hali', 'condition'),
 )
+
+#: Columns that hold a controlled value get it canonicalised; the rest keep the answer
+#: as typed, bounded to the column's own width.
+COLUMN_CLEANERS = {
+    'unit': normalize_unit,
+    'condition': normalize_condition,
+}
 
 
 def product_columns_from_specs(attributes) -> dict:
@@ -326,8 +435,11 @@ def product_columns_from_specs(attributes) -> dict:
         if column in columns:
             continue
         value = lowered.get(spec_key)
-        if isinstance(value, (str, int, float)) and str(value).strip():
-            columns[column] = ' '.join(str(value).split())[:100]
+        if not isinstance(value, (str, int, float)):
+            continue
+        answer = COLUMN_CLEANERS.get(column, lambda raw: _phrase(raw)[:100])(value)
+        if answer:
+            columns[column] = answer
     return columns
 
 

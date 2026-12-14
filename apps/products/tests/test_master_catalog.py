@@ -166,6 +166,131 @@ class TapToAddTests(TestCase):
         self.assertEqual(product.attributes['pack_size'], '12 kwa kartoni')
         self.assertEqual(product.weight, '5 litres')
 
+    def test_a_unit_answer_reaches_the_till_instead_of_the_word_pcs(self):
+        tomatoes = catalog('Nyanya', brand='Local', category='Fresh Food', niche='food',
+                           attributes={'unit': 'Kilo', 'weight': '500g'})
+        product = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch,
+            [{'master_product': tomatoes, 'selling_price': Decimal('1500'), 'quantity': 10}],
+        )[0]
+        # The desk asks food shelves for Kipimo, and the answer used to be thrown away:
+        # every tap-in wrote unit='pcs', so a crate of tomatoes came onto the till as
+        # ten pieces of nothing. The literal sat *after* the spec spread, which is the
+        # shape that made dropping it here mandatory rather than cosmetic.
+        self.assertEqual(product.unit, 'kg')
+        self.assertEqual(product.weight, '500g')
+        self.assertEqual(product.attributes['unit'], 'Kilo')
+
+    def test_a_shelf_nobody_gave_a_unit_is_still_counted_in_pieces(self):
+        phone = catalog('Infinix Hot 40', requires_imei=True, attributes={'ram': '8 GB'})
+        product = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch, [{'master_product': phone, 'quantity': 1}],
+        )[0]
+        self.assertEqual(product.unit, 'pcs')
+
+    def test_four_spellings_of_one_unit_stock_as_one_unit(self):
+        for typed in ('Kilo', 'kgs', '5 litre', '5L', 'lita', 'kartoni', 'jofta'):
+            with self.subTest(typed=typed):
+                row = catalog(f'Stock {typed}', attributes={'unit': typed})
+                product = bulk_tap_to_add_products(
+                    self.shop, self.owner, self.branch, [{'master_product': row}],
+                )[0]
+                expected = {'Kilo': 'kg', 'kgs': 'kg', '5 litre': 'litre', '5L': 'litre',
+                            'lita': 'litre', 'kartoni': 'ctn', 'jofta': 'pair'}[typed]
+                # A count belongs on the pack-size field, not on the unit the shop
+                # sells by: "5 litre" answers how much is in it, "litre" is the selling unit.
+                self.assertEqual(product.unit, expected)
+
+    def test_the_backend_unit_words_are_the_ones_the_product_form_offers(self):
+        from apps.products.catalog_fields import UNIT_CHOICES, UNIT_SYNONYMS, normalize_unit
+
+        # ``src/lib/units.ts`` is what the merchant's own form renders. A unit outside
+        # that list shows there as a blank dropdown, and the shop's next save clears the
+        # column — so a synonym invented at the desk is a silent data-loss bug, not a
+        # vocabulary improvement. This fails the day the two lists drift apart.
+        self.assertEqual(len(UNIT_CHOICES), 14)
+        self.assertEqual(
+            {canonical for canonical in UNIT_SYNONYMS.values()} - set(UNIT_CHOICES), set())
+        self.assertEqual(
+            {normalize_unit(typed) for typed in UNIT_SYNONYMS} - set(UNIT_CHOICES), set())
+        # "box" and "ctn" are kept apart on purpose: a boksi is not a carton.
+        self.assertEqual(normalize_unit('Box'), 'box')
+        self.assertEqual(normalize_unit('Carton'), 'ctn')
+
+    def test_an_unfamiliar_unit_survives_as_the_typist_typed_it(self):
+        row = catalog('Mihogo ya Kikapu', attributes={'unit': 'Kikapu'})
+        product = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch, [{'master_product': row}],
+        )[0]
+        # Guessing the nearest known word would be inventing a fact the pack did not
+        # give. A bare number is not a unit either, so it writes nothing.
+        self.assertEqual(product.unit, 'Kikapu')
+        counted = catalog('Simba', attributes={'unit': '5'})
+        second = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch, [{'master_product': counted}],
+        )[0]
+        self.assertEqual(second.unit, 'pcs')
+
+    def test_a_condition_answer_lands_on_a_choice_the_filters_use(self):
+        shoe = catalog('Bata za Nike', brand='Nike', category='Shoes', niche='fashion',
+                       attributes={'condition': 'Mitumba', 'size': 'UK8'})
+        product = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch, [{'master_product': shoe}],
+        )[0]
+        # ``condition`` is a dropdown and a storefront filter, not free text.
+        self.assertEqual(product.condition, 'used')
+        self.assertEqual(product.attributes['condition'], 'Mitumba')
+
+    def test_a_grade_that_is_not_one_of_the_choices_leaves_the_column_blank(self):
+        shoe = catalog('Kitowe', category='Shoes', niche='fashion',
+                       attributes={'condition': 'Nzuri sana', 'hali': 'mpya'})
+        product = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch, [{'master_product': shoe}],
+        )[0]
+        # "Nzuri sana" tells a buyer nothing a filter can act on, so it stays a spec
+        # answer; the Swahili heading behind it is what fills the column.
+        self.assertEqual(product.condition, 'new')
+        untranslatable = catalog('Kitowe II', category='Shoes', niche='fashion',
+                                 attributes={'condition': 'Zaidi ya nusu'})
+        second = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch, [{'master_product': untranslatable}],
+        )[0]
+        self.assertIsNone(second.condition)
+
+    def test_a_retap_fills_the_columns_the_first_tap_missed(self):
+        shoe = catalog('Bata ya Kamba', brand='Kamba', category='Shoes', niche='fashion',
+                       attributes={'size': 'UK8', 'unit': 'Paa'})
+        first = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch, [{'master_product': shoe, 'quantity': 1}],
+        )[0]
+        first.size = None  # stocked before the desk's details reached these columns
+        first.save(update_fields=['size'])
+
+        second = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch, [{'master_product': shoe}],
+        )[0]
+        # Restocking should not leave a hole a merchant has to delete the product to
+        # repair — but it only ever fills a column this shop never filled.
+        self.assertEqual(second.size, 'UK8')
+        self.assertEqual(second.unit, 'Paa')
+
+    def test_a_retap_never_rewrites_the_unit_a_shop_chose(self):
+        tomatoes = catalog('Nyanya', category='Fresh Food', niche='food',
+                           attributes={'unit': 'Kilo'})
+        first = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch, [{'master_product': tomatoes, 'quantity': 1}],
+        )[0]
+        first.unit = 'pcs'  # this stall weighs nothing, it counts tomatoes
+        first.save(update_fields=['unit'])
+
+        second = bulk_tap_to_add_products(
+            self.shop, self.owner, self.branch, [{'master_product': tomatoes}],
+        )[0]
+        # Deliberate, and it is why rows stocked earlier keep whatever they show today:
+        # a filled column is the merchant's answer, whether they typed it or an old
+        # default did. Correcting past tap-ins is a separate, announced job.
+        self.assertEqual(second.unit, 'pcs')
+
     def test_a_second_tap_leaves_merchant_edited_specs_alone(self):
         payload = {'master_product': self.phone, 'selling_price': Decimal('210000'), 'quantity': 1}
         first = bulk_tap_to_add_products(self.shop, self.owner, self.branch, [payload])[0]

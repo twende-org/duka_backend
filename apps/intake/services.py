@@ -21,6 +21,7 @@ from django.core.files.storage import default_storage
 from django.db import transaction
 
 from apps.core.assistant import AssistantError
+from apps.products.catalog_fields import normalize_unit
 from apps.products.models import Branch, Category, Product
 from apps.products.services import adjust_inventory
 
@@ -432,7 +433,9 @@ def apply_intake_batch(batch, user):
                     branch=branch,
                     category=category,
                     name=name[:255],
-                    unit=draft.unit or 'pcs',
+                    # The same canonical unit words the catalogue tap-in writes, so a
+                    # carton read by camera and a row typed at the desk land on one word.
+                    unit=normalize_unit(draft.unit) or 'pcs',
                     buying_price=draft.buying_price,
                     selling_price=draft.selling_price,
                     tax_rate=draft.tax_rate_percent,

@@ -520,6 +520,13 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
             # exactly as tapping after a Firestore delete did.
             product = Product.objects.filter(shop=shop, master_product=master, is_active=True).first()
             if product is None:
+                # A shelf nobody gave a unit to is still counted in pieces. The
+                # fallback belongs inside this dict rather than as its own keyword
+                # argument below: the spread is what carries a typist's "Kipimo: Kilo"
+                # onto the shelf, and a literal next to it raises TypeError for every
+                # row in the app that answers the question.
+                shelf_columns = product_columns_from_specs(master.attributes)
+                shelf_columns.setdefault('unit', 'pcs')
                 product = Product.objects.create(
                     shop=shop,
                     master_product=master,
@@ -533,11 +540,11 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
                     requires_imei=master.requires_imei,
                     # Specs ride over so the shelf shows what the picker promised, and
                     # the ones the shop keeps its own columns for (a shoe's size, a
-                    # fabric's colour) land in those columns too — otherwise the POS
-                    # sells a "Bata ya Kamba" with no size on it.
+                    # fabric's colour, a crate's unit) land in those columns too —
+                    # otherwise the POS sells a "Bata ya Kamba" with no size on it and
+                    # a crate of tomatoes by the piece.
                     attributes=dict(master.attributes or {}),
-                    **product_columns_from_specs(master.attributes),
-                    unit='pcs',
+                    **shelf_columns,
                     buying_price=item.get('buying_price') or Decimal('0'),
                     selling_price=item.get('selling_price') or Decimal('0'),
                     wholesale_price=item.get('wholesale_price') or Decimal('0'),
@@ -562,6 +569,14 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
                 if category and product.category_id is None:
                     product.category = category
                     changed.append('category')
+                # A row stocked before its details reached these columns is still
+                # missing them, and the merchant is not going to delete and re-add it.
+                # Only a column this shop never filled is written: a value the merchant
+                # typed themselves outranks the catalogue's, as it does for the specs.
+                for column, answer in product_columns_from_specs(master.attributes).items():
+                    if getattr(product, column, None) in (None, ''):
+                        setattr(product, column, answer)
+                        changed.append(column)
                 if changed:
                     product.save(update_fields=changed + ['updated_at'])
 

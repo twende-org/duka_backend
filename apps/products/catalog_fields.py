@@ -28,9 +28,26 @@ LABEL_MAX = 60
 #: a typist told to fill six "required" details starts inventing values to clear it.
 REQUIRED_MAX_PER_WORD = 3
 
+#: What shape an answer takes. Six, because each one buys something specific and
+#: nothing else: a keyboard on a phone (`number`), a unit beside the box (`measure`),
+#: a list to tap instead of spell (`choice`), yes/no stored as one word instead of
+#: four (`yesno`), a calendar (`date`). `text` is the honest remainder.
+FIELD_TYPES = ('text', 'measure', 'number', 'choice', 'yesno', 'date')
+
+#: A picker a lead cannot scan on a phone is a picker nobody uses, and a photo reader
+#: shown twenty spellings returns none of them.
+OPTIONS_MAX = 12
+OPTION_MAX = 40
+HINT_MAX = 90
+
 
 def _field(key: str, sw: str, en: str, required: bool = False) -> dict:
     return {'key': key, 'sw': sw, 'en': en, 'required': required}
+
+
+def _bounded(value, limit: int) -> str:
+    """Whitespace-collapsed, length-capped text — what a label or option may be."""
+    return ' '.join(str(value or '').split())[:limit]
 
 
 #: What a vertical asks when one of its words has no list of its own.
@@ -476,8 +493,40 @@ def defaults_for(section_key: str, word_name: str = '') -> list:
         wanted = ' '.join(word_name.split()).lower()
         for name, fields in named.items():
             if name.lower() == wanted:
-                return [dict(field) for field in fields]
-    return [dict(field) for field in SECTION_FIELDS.get(section_key, [])]
+                return normalize_fields(fields)
+    return normalize_fields(SECTION_FIELDS.get(section_key, []))
+
+
+def _field_shape(item: dict) -> dict:
+    """The typing hints a lead attached to one detail, cleaned or dropped.
+
+    Kept out of :func:`normalize_fields` so the list-level rules stay readable, and
+    deliberately forgiving: a hint nobody recognises degrades to a plain text box
+    rather than losing the detail, because the detail itself is what a shop needs.
+    """
+    shape = {'type': _bounded(item.get('type') or 'text', 20).lower()}
+    if shape['type'] not in FIELD_TYPES:
+        shape['type'] = 'text'
+    # A *declared* unit is a constraint on the answer, so unlike a typed answer it may
+    # not be an unfamiliar word: the picker the form builds has to contain it.
+    unit = normalize_unit(item.get('unit'))
+    if unit in UNIT_CHOICES:
+        shape['unit'] = unit
+    raw_options = item.get('options')
+    if isinstance(raw_options, str):
+        raw_options = re.split(r'[,\n;|]+', raw_options)
+    options = []
+    if isinstance(raw_options, (list, tuple)):
+        for option in raw_options:
+            text = _bounded(option, OPTION_MAX)
+            if text and text.lower() not in {kept.lower() for kept in options}:
+                options.append(text)
+    if options:
+        shape['options'] = options[:OPTIONS_MAX]
+    hint = _bounded(item.get('hint'), HINT_MAX)
+    if hint:
+        shape['hint'] = hint
+    return shape
 
 
 def normalize_fields(raw) -> list:
@@ -510,10 +559,11 @@ def normalize_fields(raw) -> list:
         seen.add(dedupe)
         out.append({
             'key': slug,
-            'sw': ' '.join(str(item.get('sw') or '').split())[:LABEL_MAX],
-            'en': ' '.join(str(item.get('en') or item.get('label') or slug).split())[:LABEL_MAX],
+            'sw': _bounded(item.get('sw'), LABEL_MAX),
+            'en': _bounded(item.get('en') or item.get('label'), LABEL_MAX) or slug,
             'required': bool(item.get('required')) and len(
                 [f for f in out if f.get('required')]) < REQUIRED_MAX_PER_WORD,
+            **_field_shape(item),
         })
     return out
 

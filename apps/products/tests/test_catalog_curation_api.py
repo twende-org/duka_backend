@@ -618,6 +618,77 @@ class ShelfWordFieldsTests(CurationApiTests):
         self.assertEqual([field['key'] for field in fields if field['required']],
                          ['volume', 'pack_type', 'shelf_life'])
 
+    def test_a_shape_a_lead_sets_comes_back_on_every_door_that_reads_it(self):
+        # The desk types from the list this API returns. If PATCH accepted a type and the
+        # read dropped it, the form would quietly revert to a plain text box and the lead
+        # would keep re-saving it — which is how a feature dies without a bug report.
+        patched = self.as_lead.patch(f'/api/v1/catalog/categories/{self.oil.pk}/', {'fields': [
+            {'key': 'volume', 'sw': 'Kiasi', 'en': 'Volume', 'required': True,
+             'type': 'measure', 'unit': 'litre'},
+            {'key': 'pack_type', 'en': 'Pack', 'type': 'choice',
+             'options': ['Bottle', 'Sachet', 'Can', 'Jerry can']},
+            {'key': 'expiry_date', 'en': 'Best before', 'type': 'date'},
+        ]}, format='json')
+        self.assertEqual(patched.status_code, 200, patched.data)
+        by_key = {field['key']: field for field in patched.data['fields']}
+        self.assertEqual(by_key['volume']['type'], 'measure')
+        self.assertEqual(by_key['volume']['unit'], 'litre')
+        self.assertEqual(by_key['pack_type']['options'],
+                         ['Bottle', 'Sachet', 'Can', 'Jerry can'])
+        self.assertEqual(by_key['expiry_date']['type'], 'date')
+        # The typist's read of the same word is the same list, not a second copy of it.
+        filed = self.words(self.as_typist, 'food')['Cooking Oil']['fields']
+        self.assertEqual([(f['key'], f['type']) for f in filed],
+                         [('volume', 'measure'), ('pack_type', 'choice'),
+                          ('expiry_date', 'date')])
+        self.assertEqual(CatalogCategory.objects.get(pk=self.oil.pk).fields, filed)
+
+    def test_a_detail_nobody_gave_a_shape_is_still_a_usable_text_box(self):
+        # The current editor sends {key, sw, en, required} and nothing else. Those rows
+        # must normalise to something a form can render, not to a field with no type.
+        patched = self.as_lead.patch(f'/api/v1/catalog/categories/{self.oil.pk}/', {'fields': [
+            {'key': 'origin', 'en': 'Origin'},
+        ]}, format='json')
+        self.assertEqual(patched.data['fields'],
+                         [{'key': 'origin', 'sw': '', 'en': 'Origin', 'required': False,
+                           'type': 'text'}])
+
+    def test_a_shape_nobody_recognises_degrades_instead_of_losing_the_detail(self):
+        # A lead typing "currency" (not offered yet) still wants that price collected. The
+        # cost of an unknown type falls on the widget, never on the question itself.
+        patched = self.as_lead.patch(f'/api/v1/catalog/categories/{self.oil.pk}/', {'fields': [
+            {'key': 'refill', 'type': 'CURRENCY', 'options': 'Bottle, sachet, bottle',
+             'unit': 'bottle', 'hint': 'x' * 300},
+        ]}, format='json')
+        field = patched.data['fields'][0]
+        self.assertEqual(field['type'], 'text')
+        self.assertNotIn('unit', field)
+        # Options typed as one comma-separated string are still a list of choices, and a
+        # spelling written twice is offered once.
+        self.assertEqual(field['options'], ['Bottle', 'sachet'])
+        self.assertEqual(len(field['hint']), 90)
+
+    def test_an_overlong_option_list_is_cut_to_tappable_size_not_refused(self):
+        # A 400 here would strand a lead mid-save over someone else's opinion of how many
+        # pickers fit a phone screen, so the ceiling trims and the save goes through.
+        patched = self.as_lead.patch(f'/api/v1/catalog/categories/{self.oil.pk}/', {'fields': [
+            {'key': 'size', 'type': 'choice',
+             'options': [f'option {index} ' + 'y' * 60 for index in range(30)]},
+        ]}, format='json')
+        self.assertEqual(patched.status_code, 200, patched.data)
+        options = patched.data['fields'][0]['options']
+        self.assertEqual(len(options), 12)
+        self.assertTrue(all(len(option) <= 40 for option in options))
+
+    def test_the_vertical_default_arrives_in_the_same_shape_as_a_lead_s_own_list(self):
+        # Packs are hand-written in ``catalog_fields``. A field that skips the same
+        # normalising would mean the default door and the configured door disagree.
+        for word in self.words(self.as_typist, 'food').values():
+            for field in word['fields']:
+                self.assertIn(field['type'], ('text', 'measure', 'number', 'choice',
+                                              'yesno', 'date'), f'{word["name"]}:{field["key"]}')
+                self.assertNotIn('unit', field)
+
     def test_a_lead_can_add_the_list_while_adding_the_word(self):
         added = self.as_lead.post('/api/v1/catalog/categories/', {
             'section': 'food', 'name': 'Rice', 'nameSw': 'Mchele',

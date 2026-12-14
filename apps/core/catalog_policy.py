@@ -75,6 +75,15 @@ def can_read_section(user, section_key: str) -> bool:
     return bool(section_key) and section_key in readable_section_keys(user)
 
 
+def row_section_key(row) -> str:
+    """The vertical a row belongs to: its link when it has one, its lane otherwise.
+
+    Both name the same shelf, and a row with neither is nobody's.
+    """
+    section = getattr(row, 'section', None)
+    return section.key if section is not None else (getattr(row, 'niche', '') or '')
+
+
 def can_write_row(user, row) -> bool:
     """Only inside their own vertical — and, for a curator, only their own rows.
 
@@ -82,9 +91,7 @@ def can_write_row(user, row) -> bool:
     pick), so the vertical is read from the link when present and from ``niche``
     otherwise: both name the same shelf, and a row with neither is nobody's.
     """
-    section = getattr(row, 'section', None)
-    key = section.key if section is not None else (getattr(row, 'niche', '') or '')
-    if not can_write_section(user, key):
+    if not can_write_section(user, row_section_key(row)):
         return False
     if user.is_superuser:
         return True
@@ -93,6 +100,21 @@ def can_write_row(user, row) -> bool:
     # review queue existed (no submitter) stay editable by anyone in the vertical.
     owner = getattr(row, 'submitted_by', '') or ''
     return not owner or owner == str(user.pk)
+
+
+def can_retire_row(user, row) -> bool:
+    """Switching a row off is a lead's cleanup, not only the typist's own edit.
+
+    ``can_write_row`` keeps teammates out of each other's typing, which is right while
+    both people are working on the row — but it also left a bad live row unswitch-offable
+    once its typist left, while ``restore/`` already lets that same lead put it back.
+    Retiring is reversible inside the undo window and writes the same audit row, so the
+    lead's half of that pair is the one that has to be open. Editing another person's
+    row stays closed: that is the overwrite this rule exists to stop.
+    """
+    if can_write_row(user, row):
+        return True
+    return bool(is_lead(user) and can_write_section(user, row_section_key(row)))
 
 
 #: How many rows one person may file or edit per day. A typo at fifteen an hour is

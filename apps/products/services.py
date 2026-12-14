@@ -46,6 +46,23 @@ def catalog_barcode_clash(barcode, exclude=None):
     return rows.first()
 
 
+def catalog_clash_payload(row, reason: str):
+    """How a collision is reported to the desk: what it hits, and where that row stands.
+
+    The photo reader and the typing form answer the same question, so they send the same
+    shape back. A second builder is how one door ends up promising a warning the other
+    never gives.
+    """
+    if row is None:
+        return None
+    return {
+        'reason': reason,
+        'rowId': str(row.pk),
+        'rowName': str(row).strip(),
+        'reviewStatus': row.review_status,
+    }
+
+
 #: What one catalogue change is recorded as, and what ``restore`` puts back.
 CATALOG_SNAPSHOT_FIELDS = (
     'name', 'brand', 'category_name', 'niche', 'section', 'barcode', 'image_url',

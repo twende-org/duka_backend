@@ -363,6 +363,40 @@ class ReviewTests(CurationApiTests):
         response = self.client_for(self.typist2).post(f'{self.url}restore/')
         self.assertEqual(response.status_code, 403)
 
+    def test_a_lead_can_switch_off_a_row_another_typist_filed(self):
+        # Restore has always been a lead's act in their own vertical, so the paired act of
+        # taking a bad row down could not be left to whoever typed it: once that person's
+        # account closed, the row stayed live with nobody able to act on it.
+        self.as_lead.post(f'{self.url}publish/')
+        response = self.as_lead.delete(self.url)
+        self.assertEqual(response.status_code, 204, response.data)
+        self.assertFalse(MasterProduct.objects.get(pk=self.created).is_active)
+
+    def test_a_teammate_still_cannot_switch_off_another_person_s_row(self):
+        # Opening the lead's half of that pair must not undo the reason the editing rule
+        # exists: two people over one row, one of them quietly winning.
+        self.as_lead.post(f'{self.url}publish/')
+        response = self.client_for(self.typist2).delete(self.url)
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(MasterProduct.objects.get(pk=self.created).is_active)
+
+    def test_a_refusal_names_the_rule_that_refused_it(self):
+        # Both refusals used to read "Catalogue curator access required", which sent a
+        # typist to check a grant they already hold. One needs a grant, the other needs a
+        # lead, so they cannot share a sentence.
+        teammate = self.client_for(self.typist2).patch(
+            self.url, {'name': 'Renamed Over Someone'}, format='json')
+        self.assertEqual(teammate.status_code, 403)
+        self.assertIn('another typist', str(teammate.data['detail']))
+
+        grocery_lead = curator('grocery-only-lead', 'food', lead=True)
+        handset = self.create(self.client_for(self.gadget_typist), name='Tecno Spark 20',
+                              category=str(self.phone_word.pk)).data['id']
+        outside = self.client_for(grocery_lead).delete(
+            f'/api/v1/catalog/master-products/{handset}/')
+        self.assertEqual(outside.status_code, 403)
+        self.assertIn('not one of your verticals', str(outside.data['detail']))
+
     def test_the_undo_window_is_seven_days(self):
         self.as_lead.post(f'{self.url}publish/')
         self.as_typist.delete(self.url)
@@ -831,6 +865,79 @@ class AnswerShapingTests(CurationApiTests):
                                     {'attributes': {}}, format='json')
         self.assertEqual(edit.status_code, 200, edit.data)
         self.assertEqual(edit.data['attributes'], {})
+
+
+class DuplicateProbeTests(CurationApiTests):
+    """The desk asks the duplicate guard itself, so a warning cannot promise more than a filing.
+
+    Identity is brand and name folded, decided in :mod:`apps.products.services`. Copying that
+    rule into the app is what would let a form stay green and the POST still refuse — the same
+    two-implementations failure the shelf shapes ran into one layer away.
+    """
+
+    url = '/api/v1/catalog/master-products/clash/'
+
+    def test_a_name_already_filed_is_reported_while_the_form_is_still_open(self):
+        self.create(self.as_typist, name='Sunco 5L')
+        # Spacing and case are the typist's, not the product's: "sunco  5l" is the row they
+        # are about to duplicate, so the folded spelling is what has to answer.
+        probe = self.as_lead.get(self.url, {'name': 'sunco  5l', 'brand': 'SUNCO'})
+        self.assertEqual(probe.status_code, 200, probe.data)
+        clash = probe.data['name']
+        self.assertEqual(clash['reason'], 'name')
+        self.assertEqual(clash['reviewStatus'], 'pending')
+        self.assertIn('Sunco 5L', clash['rowName'])
+        self.assertIsNone(probe.data['barcode'])
+
+    def test_a_product_nobody_holds_gets_an_empty_answer(self):
+        probe = self.as_typist.get(self.url, {'name': 'Fresh Mango Nectar 1L', 'brand': 'Fresh',
+                                              'barcode': '6190000000111'})
+        self.assertEqual(probe.status_code, 200, probe.data)
+        self.assertEqual(probe.data, {'name': None, 'barcode': None})
+
+    def test_a_shared_code_is_reported_apart_from_a_shared_name(self):
+        self.create(self.as_typist, name='Sunco 5L', barcode='6001234567890')
+        probe = self.as_typist.get(self.url, {'name': 'Lindo Gold 5L', 'brand': 'Lindo',
+                                              'barcode': '6001234567890'})
+        self.assertEqual(probe.status_code, 200, probe.data)
+        # A code on another row and a name on another row are different mistakes: one is the
+        # same product typed twice, the other is two products sharing one label.
+        self.assertIsNone(probe.data['name'])
+        self.assertEqual(probe.data['barcode']['reason'], 'barcode')
+
+    def test_the_row_being_edited_is_never_its_own_duplicate(self):
+        created = self.create(self.as_typist, name='Sunco 5L').data['id']
+        probe = self.as_typist.get(self.url, {'name': 'Sunco 5L', 'brand': 'Sunco',
+                                              'exclude': created})
+        self.assertEqual(probe.status_code, 200, probe.data)
+        self.assertIsNone(probe.data['name'])
+
+    def test_a_row_a_lead_turned_down_does_not_hold_the_name(self):
+        created = self.create(self.as_typist, name='Sunco 5L').data['id']
+        self.as_lead.post(f'/api/v1/catalog/master-products/{created}/reject/')
+        probe = self.as_typist.get(self.url, {'name': 'Sunco 5L', 'brand': 'Sunco'})
+        self.assertIsNone(probe.data['name'])
+
+    def test_a_switched_off_row_still_holds_the_name(self):
+        # The guard and the probe must agree: a retired row blocks a second filing, so it has
+        # to warn about it too, or the desk says "clear" and the POST says otherwise.
+        created = self.create(self.as_typist, name='Sunco 5L').data['id']
+        url = f'/api/v1/catalog/master-products/{created}/'
+        self.as_lead.post(f'{url}publish/')
+        self.as_typist.delete(url)
+        probe = self.as_typist.get(self.url, {'name': 'Sunco 5L', 'brand': 'Sunco'})
+        self.assertIsNotNone(probe.data['name'])
+
+    def test_an_unreadable_exclude_answers_like_no_exclude_at_all(self):
+        self.create(self.as_typist, name='Sunco 5L')
+        probe = self.as_typist.get(self.url, {'name': 'Sunco 5L', 'brand': 'Sunco',
+                                              'exclude': 'not-a-uuid'})
+        self.assertEqual(probe.status_code, 200, probe.data)
+        self.assertIsNotNone(probe.data['name'])
+
+    def test_a_merchant_cannot_ask_the_probe(self):
+        response = self.client_for(self.merchant).get(self.url, {'name': 'Sunco 5L'})
+        self.assertEqual(response.status_code, 403)
 
 
 class AiDraftTests(CurationApiTests):

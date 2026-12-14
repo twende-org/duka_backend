@@ -25,6 +25,7 @@ from api.v1.serializers.products import (
 )
 from apps.products.services import (
     adjust_inventory, bulk_import_products, bulk_tap_to_add_products,
+    catalog_barcode_clash, catalog_clash_payload, catalog_name_clash,
     catalog_snapshot, log_catalog_edit, register_serial_items,
 )
 from apps.products.selectors import catalog_facets, search_master_products
@@ -453,6 +454,35 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
         instance.is_active = False
         instance.save(update_fields=['is_active', 'updated_at'])
         log_catalog_edit(instance, self.request.user, 'retired', before, catalog_snapshot(instance))
+
+    @action(detail=False, methods=['get'], url_path='clash')
+    def clash(self, request):
+        """Would this name or code collide with a row the catalogue already holds?
+
+        Asked while the form is still on screen, so a typist hears about the duplicate before
+        they have typed the whole row rather than after a refusal that costs them the typing.
+        The answer comes from the duplicate guard's own functions: identity is brand and name
+        folded together, and a second implementation of that rule on the client is how one
+        door starts accepting what the other refuses.
+        """
+        name = (request.query_params.get('name') or '').strip()
+        brand = (request.query_params.get('brand') or '').strip()
+        barcode = (request.query_params.get('barcode') or '').strip()
+        exclude = self._row_to_exclude(request.query_params.get('exclude'))
+        return Response({
+            'name': catalog_clash_payload(catalog_name_clash(name, brand, exclude=exclude), 'name'),
+            'barcode': catalog_clash_payload(catalog_barcode_clash(barcode, exclude=exclude), 'barcode'),
+        })
+
+    def _row_to_exclude(self, raw):
+        """The row being edited, so a form never reports itself as its own duplicate."""
+        pk = (raw or '').strip()
+        if not pk:
+            return None
+        try:
+            return self.get_queryset().filter(pk=pk).first()
+        except (ValidationError, ValueError):
+            return None
 
     @action(detail=True, methods=['post'])
     def publish(self, request, pk=None):

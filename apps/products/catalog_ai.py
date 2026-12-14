@@ -17,7 +17,7 @@ from apps.products.catalog_fields import (
     FIELD_ALIASES, UNIT_TRACKED_WORDS, fields_of, value_for_key,
 )
 from apps.products.models import CatalogCategory
-from apps.products.services import catalog_barcode_clash, catalog_name_clash
+from apps.products.services import catalog_barcode_clash, catalog_clash_payload, catalog_name_clash
 
 #: A photo of a shelf legitimately holds twenty products; more than that is the model
 #: inventing rows, and every one of them costs a typist review time.
@@ -95,19 +95,9 @@ def _match_word(answer, index, words, section_key: str = ''):
 def _clash(answer):
     """Whether filing this draft would be refused, and what it collides with."""
     clash = catalog_name_clash(answer.get('name', ''), answer.get('brand', ''))
-    if clash is None:
-        clash = catalog_barcode_clash(answer.get('barcode', ''))
-        reason = 'barcode'
-    else:
-        reason = 'name'
-    if clash is None:
-        return None
-    return {
-        'reason': reason,
-        'rowId': str(clash.pk),
-        'rowName': str(clash).strip(),
-        'reviewStatus': clash.review_status,
-    }
+    if clash is not None:
+        return catalog_clash_payload(clash, 'name')
+    return catalog_clash_payload(catalog_barcode_clash(answer.get('barcode', '')), 'barcode')
 
 
 def shape_drafts(answers, words, section_key: str = ''):

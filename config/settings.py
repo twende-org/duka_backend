@@ -305,6 +305,20 @@ AI_INTAKE_MIN_CONFIDENCE = float(os.environ.get('AI_INTAKE_MIN_CONFIDENCE', '0.6
 # Shop.ai_intake_monthly_limit (null = this default).
 AI_INTAKE_MONTHLY_LIMIT_PER_SHOP = int(os.environ.get('AI_INTAKE_MONTHLY_LIMIT_PER_SHOP', '20'))
 
+# What the platform pays its typists (apps/products/services.py). A bundle is the
+# settlement step rather than a bonus: 50 rows a lead accepted pays 10,000 TZS, so a row
+# typed by hand is worth 200. A row the camera read pays half, because the platform
+# bought the model call that produced it. Both rates are written per bundle of the same
+# size so the two numbers can be read side by side, and every figure left blank below
+# falls back to the rate the scheme started on.
+CATALOG_PAYOUT_BUNDLE_ROWS = int(os.environ.get('CATALOG_PAYOUT_BUNDLE_ROWS', '50'))
+CATALOG_PAYOUT_BUNDLE_TZS = os.environ.get('CATALOG_PAYOUT_BUNDLE_TZS', '10000')
+CATALOG_AI_PAYOUT_BUNDLE_TZS = os.environ.get('CATALOG_AI_PAYOUT_BUNDLE_TZS', '5000')
+CATALOG_PAYOUT_CURRENCY = os.environ.get('CATALOG_PAYOUT_CURRENCY', 'TZS')
+# How long after a photo was read a filed row still counts as having come from it: a
+# typist photographs one shelf, then files the boxes off it one at a time over an hour.
+CATALOG_AI_MATCH_HOURS = int(os.environ.get('CATALOG_AI_MATCH_HOURS', '24'))
+
 # Delivery App sync (apps.core.delivery_sync)
 # Port of functions/src/sync/deliverySync.js: mirrors published products into a
 # *second* Firebase project (the courier marketplace). Remote writes leave this

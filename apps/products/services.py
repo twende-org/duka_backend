@@ -122,21 +122,85 @@ def log_catalog_edit(row, user, action, before, after):
 
 
 # What the platform pays its typists: 10,000 TZS for every 50 products a lead accepts,
-# so one accepted row is worth 200. Both numbers read from settings so the rate can move
-# without a migration. The amount a credit carries never changes after it is minted —
-# an old statement has to keep adding up the way it did the day it was written.
-CATALOG_PAYOUT_BUNDLE_ROWS = int(getattr(settings, 'CATALOG_PAYOUT_BUNDLE_ROWS', 50))
+# so one accepted row typed by hand is worth 200. A row the model read off a photo pays
+# half — 5,000 a bundle, 100 a row — because the platform bought the OpenRouter call that
+# produced it. Every number reads from settings so a rate can move without a migration.
+# The amount a credit carries never changes after it is minted: an old statement has to
+# keep adding up the way it did the day it was written.
+CATALOG_PAYOUT_BUNDLE_ROWS = max(1, int(getattr(settings, 'CATALOG_PAYOUT_BUNDLE_ROWS', 50)))
 CATALOG_PAYOUT_BUNDLE_TZS = Decimal(str(getattr(settings, 'CATALOG_PAYOUT_BUNDLE_TZS', '10000')))
+CATALOG_AI_PAYOUT_BUNDLE_TZS = Decimal(str(getattr(settings, 'CATALOG_AI_PAYOUT_BUNDLE_TZS', '5000')))
 CATALOG_PAYOUT_CURRENCY = getattr(settings, 'CATALOG_PAYOUT_CURRENCY', 'TZS')
+CATALOG_AI_MATCH_HOURS = max(1, int(getattr(settings, 'CATALOG_AI_MATCH_HOURS', 24)))
 CATALOG_CREDIT_VALUE = (
     CATALOG_PAYOUT_BUNDLE_TZS / Decimal(CATALOG_PAYOUT_BUNDLE_ROWS)
 ).quantize(Decimal('0.01'))
+CATALOG_AI_CREDIT_VALUE = (
+    CATALOG_AI_PAYOUT_BUNDLE_TZS / Decimal(CATALOG_PAYOUT_BUNDLE_ROWS)
+).quantize(Decimal('0.01'))
+
+
+def credit_value_for(row):
+    """What one accepted row is worth: half for a row the model read, full for typing.
+
+    Read off the row, never off the caller, and stamped onto the credit when the money is
+    minted — so a rate changed next month cannot rewrite what a past row was promised.
+    """
+    return CATALOG_AI_CREDIT_VALUE if getattr(row, 'filed_via_ai', False) else CATALOG_CREDIT_VALUE
 
 
 def bundle_split(count):
     """How many whole bundles accepted rows make, and how many are left waiting."""
     whole = int(count) // CATALOG_PAYOUT_BUNDLE_ROWS
     return whole, int(count) - whole * CATALOG_PAYOUT_BUNDLE_ROWS
+
+
+def record_ai_drafts(user, drafts, section=''):
+    """Write down what the model just read, so the filing door can price it later.
+
+    The photo endpoint is otherwise read-only, and a rate that depends on whether the
+    camera was used needs the platform's own memory of the call rather than the client's
+    account of it. Old lines for the same filer are cleared here, which is what keeps the
+    table from growing on every shelf photo forever.
+    """
+    from .models import CatalogAiDraft
+
+    filer = str(getattr(user, 'pk', '') or '')
+    if not filer or not drafts:
+        return 0
+    stale = timezone.now() - timedelta(hours=CATALOG_AI_MATCH_HOURS)
+    CatalogAiDraft.objects.filter(filer=filer, created_at__lt=stale).delete()
+    CatalogAiDraft.objects.bulk_create([
+        CatalogAiDraft(
+            filer=filer,
+            identity=catalog_identity(draft.get('brand'), draft.get('name')),
+            row_name=str(draft.get('name') or '')[:255],
+            section=(draft.get('sectionKey') or section or '')[:64],
+        )
+        for draft in drafts
+    ])
+    return len(drafts)
+
+
+def came_from_ai(user, brand, name, declared=False):
+    """Whether this row is one the model read rather than one somebody typed.
+
+    The platform's own record decides, matched on the folded brand+name the duplicate
+    guard uses, so a typist who corrects the model's spelling still gets the photo rate
+    and cannot dodge it by retyping. Declaring it from the desk is honoured too — that
+    claim can only move a row to the cheaper rate, never to the dearer one.
+    """
+    from .models import CatalogAiDraft
+
+    filer = str(getattr(user, 'pk', '') or '')
+    if not filer:
+        return False
+    recent = CatalogAiDraft.objects.filter(
+        filer=filer, created_at__gte=timezone.now() - timedelta(hours=CATALOG_AI_MATCH_HOURS),
+    )
+    if declared:
+        return recent.exists()
+    return recent.filter(identity=catalog_identity(brand, name)).exists()
 
 
 def grant_catalog_credit(row, lead):
@@ -151,6 +215,9 @@ def grant_catalog_credit(row, lead):
     * nobody's name is on it, which is true of every row filed before the queue existed;
     * the approver is the filer: a lead is already blocked from that, a superuser is not;
     * the row was accepted before, so a second publish is not a second payday.
+
+    The amount follows the row: typing pays full, a row the camera read pays half,
+    because the platform bought the model call.
     """
     from .models import CatalogCredit
 
@@ -164,7 +231,7 @@ def grant_catalog_credit(row, lead):
         earner=row.submitted_by,
         defaults={
             'earner_email': row.submitted_by_email,
-            'amount': CATALOG_CREDIT_VALUE,
+            'amount': credit_value_for(row),
             'currency': CATALOG_PAYOUT_CURRENCY,
             'filed_at': row.submitted_at,
             'decided_by': str(getattr(lead, 'pk', '') or ''),
@@ -203,6 +270,8 @@ def payout_rate():
         'bundleRows': CATALOG_PAYOUT_BUNDLE_ROWS,
         'bundleAmount': float(CATALOG_PAYOUT_BUNDLE_TZS),
         'rowValue': float(CATALOG_CREDIT_VALUE),
+        'aiBundleAmount': float(CATALOG_AI_PAYOUT_BUNDLE_TZS),
+        'aiRowValue': float(CATALOG_AI_CREDIT_VALUE),
         'currency': CATALOG_PAYOUT_CURRENCY,
     }
 
@@ -227,6 +296,7 @@ def typed_work(earners, days=0):
         accepted=Count(Case(When(review_status='approved', then=1))),
         waiting=Count(Case(When(review_status='pending', then=1))),
         turned_down=Count(Case(When(review_status='rejected', then=1))),
+        from_ai=Count(Case(When(filed_via_ai=True, then=1))),
     ):
         out[stat['submitted_by']] = stat
     return out
@@ -256,6 +326,7 @@ def payout_board(credits, days=0, row_limit=2000):
         open_count=Count('pk', filter=Q(status='open')),
         paid_count=Count('pk', filter=Q(status='paid')),
         void_count=Count('pk', filter=Q(status='void')),
+        open_ai=Count('pk', filter=Q(status='open', master_product__filed_via_ai=True)),
         open_sum=Sum('amount', filter=Q(status='open')),
         paid_sum=Sum('amount', filter=Q(status='paid')),
         void_sum=Sum('amount', filter=Q(status='void')),
@@ -266,6 +337,10 @@ def payout_board(credits, days=0, row_limit=2000):
             'open': stat['open_count'],
             'paid': stat['paid_count'],
             'void': stat['void_count'],
+            # Unpaid rows split by how they were made, because the two kinds are worth
+            # different money and a total that mixes them invites an argument.
+            'openAi': stat['open_ai'],
+            'openManual': stat['open_count'] - stat['open_ai'],
             'openAmount': float(stat['open_sum'] or 0),
             'paidAmount': float(stat['paid_sum'] or 0),
             'voidAmount': float(stat['void_sum'] or 0),
@@ -280,6 +355,7 @@ def payout_board(credits, days=0, row_limit=2000):
         lines.append({
             **tally,
             'filed': work.get('filed', 0),
+            'filedAi': work.get('from_ai', 0),
             'accepted': work.get('accepted', 0),
             'waitingReview': work.get('waiting', 0),
             'turnedDown': work.get('turned_down', 0),
@@ -298,6 +374,7 @@ def payout_board(credits, days=0, row_limit=2000):
         'status': credit.status,
         'masterProductId': str(credit.master_product_id),
         'rowName': str(credit.master_product),
+        'viaAi': bool(getattr(credit.master_product, 'filed_via_ai', False)),
         'filedAt': credit.filed_at,
         'decidedAt': credit.decided_at,
         'decidedByEmail': credit.decided_by_email,

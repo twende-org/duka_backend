@@ -1,7 +1,8 @@
 """What the platform owes its typists, and the ways it refuses to owe.
 
-The rate is 10,000 TZS per 50 products a lead accepts, so an accepted row carries 200.
-Money is created by the publish decision and by nothing else, which makes the tests
+The rate is 10,000 TZS per 50 products a lead accepts, so a row typed by hand carries 200.
+A row that came off a photo carries 100, because the platform paid for the model call that
+read it. Money is created by the publish decision and by nothing else, which makes the tests
 below the interesting ones: each describes a way a piecework scheme quietly pays for
 work nobody did, or fails to pay for work somebody did.
 
@@ -9,15 +10,16 @@ The bundle of 51 is minted through the service rather than 51 posts to the filin
 on purpose — the typing cap is a real limit and a test should not spend it proving
 arithmetic.
 """
+from datetime import timedelta
 from decimal import Decimal
 
 from django.core.cache import cache
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from apps.products.models import CatalogCredit, CatalogSection, MasterProduct
+from apps.products.models import CatalogAiDraft, CatalogCredit, CatalogSection, MasterProduct
 from apps.products.services import (
-    CATALOG_CREDIT_VALUE, bundle_split, grant_catalog_credit,
+    CATALOG_CREDIT_VALUE, bundle_split, grant_catalog_credit, record_ai_drafts,
 )
 from apps.users.models import User
 from django.test import TestCase
@@ -217,7 +219,8 @@ class PayoutTests(CreditTests):
         self.assertEqual(line['waitingRows'], 1)
         self.assertEqual(line['nextBundleIn'], 49)
         self.assertEqual(response.data['rate'], {
-            'bundleRows': 50, 'bundleAmount': 10000.0, 'rowValue': 200.0, 'currency': 'TZS',
+            'bundleRows': 50, 'bundleAmount': 10000.0, 'rowValue': 200.0,
+            'aiBundleAmount': 5000.0, 'aiRowValue': 100.0, 'currency': 'TZS',
         })
 
     def test_a_short_bundle_is_refused_and_nothing_changes(self):
@@ -407,3 +410,119 @@ class OwnTallyTests(CreditTests):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data['me']['earner'], str(self.lead.pk))
         self.assertEqual(response.data['me']['openAmount'], 0.0)
+
+
+class AiRateTests(CreditTests):
+    """Two rates, one queue: typing pays 200 a row, the camera pays 100.
+
+    The discount exists because a photo costs the platform an OpenRouter call, so the
+    question each of these tests answers is the same one: can the cheaper rate be dodged,
+    and can the dearer one be claimed by someone who did not type?
+    """
+
+    def photographed(self, *names, brand='Sunco'):
+        """Stand in for the camera having read these products off a shelf."""
+        record_ai_drafts(self.typist, [
+            {'brand': brand, 'name': name, 'sectionKey': 'food'} for name in names
+        ])
+
+    def test_typing_by_hand_still_pays_the_full_rate(self):
+        self.published(name='Typed By Hand Only')
+        self.assertEqual(self.credits().get().amount, Decimal('200.00'))
+
+    def test_a_row_that_came_off_a_photo_pays_half(self):
+        self.photographed('Sunco 5L')
+        row = self.filed(name='Sunco 5L')
+        self.assertTrue(row.filed_via_ai)
+        self.as_lead.post(f'/api/v1/catalog/master-products/{row.pk}/publish/')
+        self.assertEqual(self.credits().get().amount, Decimal('100.00'))
+
+    def test_the_desk_does_not_have_to_admit_that_it_used_the_camera(self):
+        # Nothing here depends on the client confessing: the match is against the drafts
+        # the platform itself handed out.
+        self.photographed('Sunco 5L')
+        response = self.as_typist.post(
+            '/api/v1/catalog/master-products/', self.payload('Sunco 5L'), format='json',
+        )
+        self.assertTrue(MasterProduct.objects.get(pk=response.data['id']).filed_via_ai)
+
+    def test_correcting_the_models_spelling_does_not_turn_a_photo_back_into_typing(self):
+        self.photographed('Sunco Cookin Oil 5ltr')
+        row = self.filed(name='Sunco Cooking Oil 5 Litres')
+        self.assertFalse(row.filed_via_ai)  # a different product, so a different rate is right
+        self.photographed('Sunco 5L')
+        declared = self.as_typist.post(
+            '/api/v1/catalog/master-products/',
+            {**self.payload('Sunco Pure Cooking Oil 5L'), 'viaAi': True}, format='json',
+        )
+        self.assertTrue(MasterProduct.objects.get(pk=declared.data['id']).filed_via_ai)
+
+    def test_claiming_a_photo_that_was_never_read_does_not_change_the_rate(self):
+        # The flag can only move a row to the cheaper rate, and only when the platform
+        # really did pay for a call for that person.
+        response = self.as_typist.post(
+            '/api/v1/catalog/master-products/',
+            {**self.payload('Typed Oil 5L'), 'viaAi': True}, format='json',
+        )
+        row = MasterProduct.objects.get(pk=response.data['id'])
+        self.assertFalse(row.filed_via_ai)
+        self.as_lead.post(f'/api/v1/catalog/master-products/{row.pk}/publish/')
+        self.assertEqual(self.credits().get().amount, Decimal('200.00'))
+
+    def test_a_photo_read_days_ago_does_not_discount_typed_work(self):
+        self.photographed('Sunco 5L')
+        CatalogAiDraft.objects.update(created_at=timezone.now() - timedelta(days=3))
+        row = self.filed(name='Sunco 5L')
+        self.assertFalse(row.filed_via_ai)
+
+    def test_fifty_photo_rows_make_a_bundle_of_five_thousand(self):
+        # The bundle is still 50 rows of accepted work — the cadence does not change, only
+        # what each row is worth, which is why the pay door sums the rows it settles. Minted
+        # through the service like every other bundle here: 50 posts would spend the filing
+        # throttle to prove arithmetic.
+        for index in range(50):
+            self.queued(name=f'Camera Carton {index}', filed_via_ai=True)
+        line = self.client_for(self.admin).get(
+            '/api/v1/catalog/credits/', {'user': str(self.typist.pk)},
+        ).data['people'][0]
+        self.assertEqual((line['open'], line['openAi'], line['openManual']), (50, 50, 0))
+        self.assertEqual(line['openAmount'], 5000.0)
+        self.assertEqual(line['bundlesReady'], 1)
+        receipt = self.client_for(self.admin).post('/api/v1/catalog/credits/pay/', {
+            'earner': str(self.typist.pk), 'rows': 50, 'reference': 'MP-AI-BUNDLE',
+        }, format='json')
+        self.assertEqual(receipt.data['amount'], 5000.0)
+
+    def test_a_mix_of_the_two_pays_each_row_at_its_own_rate(self):
+        self.photographed('Camera Oil 5L')
+        camera = self.filed(name='Camera Oil 5L')
+        typed = self.filed(name='Typed Oil 5L')
+        for row in (camera, typed):
+            self.as_lead.post(f'/api/v1/catalog/master-products/{row.pk}/publish/')
+        line = self.client_for(self.admin).get(
+            '/api/v1/catalog/credits/', {'user': str(self.typist.pk)},
+        ).data['people'][0]
+        self.assertEqual(line['openAmount'], 300.0)
+        self.assertEqual(line['openAi'], 1)
+        self.assertEqual(line['openManual'], 1)
+        self.assertEqual(line['filedAi'], 1)
+        self.assertEqual(line['bundlesReady'], 0)
+
+    def test_the_statement_says_which_rows_came_from_the_camera(self):
+        self.photographed('Sunco 5L')
+        camera = self.filed(name='Sunco 5L')
+        typed = self.filed(name='Sunco 20L')
+        for row in (camera, typed):
+            self.as_lead.post(f'/api/v1/catalog/master-products/{row.pk}/publish/')
+        rows = self.as_typist.get('/api/v1/catalog/credits/mine/').data['credits']
+        self.assertEqual({row['rowName']: (row['amount'], row['viaAi']) for row in rows}, {
+            'Sunco Sunco 5L': (100.0, True),
+            'Sunco Sunco 20L': (200.0, False),
+        })
+
+    def test_the_typist_is_told_both_rates_before_they_start(self):
+        self.photographed('Sunco 5L')
+        self.filed(name='Sunco 5L')
+        rate = self.as_typist.get('/api/v1/catalog/credits/mine/').data['rate']
+        self.assertEqual((rate['rowValue'], rate['aiRowValue']), (200.0, 100.0))
+        self.assertEqual((rate['bundleAmount'], rate['aiBundleAmount']), (10000.0, 5000.0))

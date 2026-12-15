@@ -25,7 +25,7 @@ from apps.products.catalog_fields import (
     FIELD_TYPES, HINT_MAX, MAX_FIELDS_PER_WORD, OPTION_MAX, UNIT_CHOICES, defaults_for,
 )
 from apps.products.models import (
-    CatalogCategory, CatalogEdit, CatalogSection, MasterProduct, Product,
+    CatalogAiDraft, CatalogCategory, CatalogEdit, CatalogSection, MasterProduct, Product,
 )
 from apps.products.selectors import search_master_products
 from apps.products.tests.helpers import catalog, shop_with_branch
@@ -1000,8 +1000,9 @@ class AiDraftTests(CurationApiTests):
 
     The seam under every test here is ``extract_catalog_products``: the upstream model
     is not what this surface is responsible for, but everything decided from its answer
-    is — which shelf a product lands on, which details survive, and the fact that a
-    photo writes nothing at all.
+    is — which shelf a product lands on, which details survive, and the record the read
+    leaves behind so a row can be priced as a photographed one. A photo still files no
+    product: only the typist's own POST does that.
     """
 
     url = '/api/v1/catalog/ai-draft/'
@@ -1235,6 +1236,17 @@ class AiDraftTests(CurationApiTests):
         # spelled the way the till spells it: "5L", "5 l" and "5 litres" from three
         # typists become one fact the shop can group by. Nothing is dropped or refused.
         self.assertEqual(row.attributes, {'volume': '5 litre', 'pack_type': 'Bottle'})
+
+    def test_a_photo_read_leaves_a_record_so_the_row_is_priced_as_one(self):
+        # The payout halves a row's value when it matches a draft this endpoint handed out,
+        # so a read that recorded nothing would pay the typing rate for work the platform has
+        # already paid a model to do.
+        answer = self.oil_answer()
+        self.draft(self.as_typist, [answer], section='food')
+        self.assertEqual(CatalogAiDraft.objects.filter(filer=str(self.typist.pk)).count(), 1)
+        filed = self.create(self.as_typist, name=answer['name'], brand=answer['brand'])
+        self.assertEqual(filed.status_code, 201, filed.data)
+        self.assertTrue(MasterProduct.objects.get(pk=filed.data['id']).filed_via_ai)
 
     def test_an_upstream_failure_is_passed_through_as_the_real_status(self):
         with patch('api.v1.views.products.extract_catalog_products',

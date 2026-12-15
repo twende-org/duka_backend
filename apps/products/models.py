@@ -184,6 +184,11 @@ class MasterProduct(CoreModel):
     # typed. The default is what makes the money side safe — a credit exists only
     # when the filing door asks for it.
     credit_eligible = models.BooleanField(default=False)
+    # How the row reached the desk: typed by hand, or read off a photo by the model.
+    # It decides what the row is worth, because the platform pays OpenRouter for every
+    # photo it reads. The desk's own word is not trusted — the cheaper rate is the one a
+    # worker has a reason to deny — so this is set from the drafts the server handed out.
+    filed_via_ai = models.BooleanField(default=False)
 
     class Meta:
         ordering = ['name']
@@ -226,6 +231,34 @@ class CatalogEdit(CoreModel):
 
     def __str__(self):
         return f'{self.action} {self.master_product_id} by {self.editor_email or self.editor}'
+
+
+class CatalogAiDraft(CoreModel):
+    """One product the model read off a photo, kept so the payout can price it honestly.
+
+    A hand-typed row and a row the camera read are not the same work: the second one
+    spends the platform's OpenRouter credits. The only record of that spend is this call
+    having happened, so it is written down here — one line per draft handed back — and
+    the filing door looks for a match before it decides what a row is worth. A client's
+    own claim can only ever move a row to the cheaper rate, never the other way.
+
+    Rows are pruned by the same endpoint that writes them, once a filer reads a photo
+    again after the window has passed.
+    """
+
+    filer = models.CharField(max_length=128, db_index=True)
+    # The same folded brand+name the duplicate guard uses, so a row filed after the
+    # model's answer was corrected still finds the draft it came from.
+    identity = models.CharField(max_length=255, db_index=True)
+    row_name = models.CharField(max_length=255, blank=True, default='')
+    section = models.CharField(max_length=64, blank=True, default='')
+
+    class Meta:
+        ordering = ['-created_at']
+        verbose_name_plural = 'catalogue AI drafts'
+
+    def __str__(self):
+        return f'ai draft {self.row_name or self.identity} for {self.filer}'
 
 
 class CatalogCredit(CoreModel):

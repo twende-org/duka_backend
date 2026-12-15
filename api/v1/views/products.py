@@ -29,8 +29,8 @@ from apps.products.services import (
     CATALOG_PAYOUT_BUNDLE_ROWS, adjust_inventory, bulk_import_products,
     bulk_tap_to_add_products, bundle_split,
     catalog_barcode_clash, catalog_clash_payload, catalog_name_clash,
-    catalog_snapshot, grant_catalog_credit, log_catalog_edit, payout_board, payout_rate,
-    register_serial_items, typed_work, void_catalog_credits,
+    came_from_ai, catalog_snapshot, grant_catalog_credit, log_catalog_edit, payout_board,
+    payout_rate, record_ai_drafts, register_serial_items, typed_work, void_catalog_credits,
 )
 from apps.products.selectors import catalog_facets, search_master_products
 # pyrefly: ignore [missing-import]
@@ -428,6 +428,12 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         self._raise_if_capped()
         user = self.request.user
+        via_ai = came_from_ai(
+            user,
+            serializer.validated_data.get('brand'),
+            serializer.validated_data.get('name'),
+            declared=bool(first_param(self.request.data, 'viaAi', 'via_ai')),
+        )
         row = serializer.save(
             review_status='pending', is_active=False,
             submitted_by=str(user.pk),
@@ -437,6 +443,10 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
             # be worth money. Uploads and pre-queue rows keep the default and pay
             # nothing, whoever ran them.
             credit_eligible=True,
+            # Typed by hand pays full; a row the camera read pays half, because the
+            # platform bought the model call. Fixed on the row now, so a later change of
+            # rate cannot rewrite what this row was promised.
+            filed_via_ai=via_ai,
         )
         log_catalog_edit(row, user, 'created', {}, catalog_snapshot(row))
 
@@ -795,9 +805,11 @@ class CatalogAiDraftView(APIView):
     back as drafts with the category already placed on a listed word, the fields filled,
     and a warning where the catalogue already holds that product.
 
-    Deliberately read-only. No row is written and no daily cap is spent, so a bad photo
-    costs nothing but the typist's glance — and the only way a model's guess reaches a
-    merchant is through the same pending-review path a typed row takes.
+    No catalogue row is written and no daily cap is spent, so a bad photo costs nothing
+    but the typist's glance — and the only way a model's guess reaches a merchant is
+    through the same pending-review path a typed row takes. What is kept is the memory
+    that the call happened: the rows that come of it are worth half, and that has to be
+    the platform's record rather than the desk's claim.
     """
 
     permission_classes = [IsAuthenticated, IsCatalogCurator]
@@ -832,6 +844,10 @@ class CatalogAiDraftView(APIView):
         drafts = shape_drafts(answers, words, section)
         for draft in drafts:
             draft['requiresImei'] = unit_tracked(draft['sectionKey'], draft['categoryName'])
+        # Still writes no catalogue row and spends no daily cap — but the platform paid
+        # for this model call, and the typist's rate for the rows that come of it is
+        # half, so the fact has to be kept somewhere the client cannot edit.
+        record_ai_drafts(request.user, drafts, section)
         return Response({
             'drafts': drafts,
             # Echoed so the desk can offer the same picks the photo was matched against,
@@ -952,6 +968,7 @@ class CatalogMyCreditView(APIView):
             'earnerEmail': getattr(request.user, 'email', '') or '',
             'open': 0, 'paid': 0, 'void': 0,
             'openAmount': 0.0, 'paidAmount': 0.0, 'voidAmount': 0.0,
+            'openAi': 0, 'openManual': 0,
             'bundlesReady': 0,
             'waitingRows': 0,
             'nextBundleIn': CATALOG_PAYOUT_BUNDLE_ROWS,
@@ -962,6 +979,7 @@ class CatalogMyCreditView(APIView):
             work = typed_work([me], days=days).get(me, {})
             line.update({
                 'filed': work.get('filed', 0),
+                'filedAi': work.get('from_ai', 0),
                 'accepted': work.get('accepted', 0),
                 'waitingReview': work.get('waiting', 0),
                 'turnedDown': work.get('turned_down', 0),

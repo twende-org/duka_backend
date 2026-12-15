@@ -12,7 +12,7 @@ from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import F, Q
+from django.db.models import Case, Count, F, Q, When
 from django.utils import timezone
 
 from apps.products.models import (
@@ -949,13 +949,35 @@ class CatalogCreditListView(APIView):
                 'createdAt': credit.created_at,
             })
 
+        # What each person has typed, whether it was accepted or not. The gap between
+        # these two numbers is the conversation the payout screen exists to have — a
+        # typist who sees 61 filed and 51 owed needs to see the ten still waiting.
+        filed_work = {}
+        refs = list(people.keys())
+        if refs:
+            typed = MasterProduct.objects.filter(submitted_by__in=refs)
+            if days > 0:
+                typed = typed.filter(submitted_at__gte=timezone.now() - timedelta(days=days))
+            for stat in typed.values('submitted_by').annotate(
+                filed=Count('pk'),
+                accepted=Count(Case(When(review_status='approved', then=1))),
+                waiting=Count(Case(When(review_status='pending', then=1))),
+                turned_down=Count(Case(When(review_status='rejected', then=1))),
+            ):
+                filed_work[stat['submitted_by']] = stat
+
         lines = []
         for tally in people.values():
             whole, remainder = bundle_split(tally['open'])
+            work = filed_work.get(tally['earner'], {})
             lines.append({
                 **tally,
                 'openAmount': float(tally['openAmount']),
                 'paidAmount': float(tally['paidAmount']),
+                'filed': work.get('filed', 0),
+                'accepted': work.get('accepted', 0),
+                'waitingReview': work.get('waiting', 0),
+                'turnedDown': work.get('turned_down', 0),
                 'bundlesReady': whole,
                 'waitingRows': remainder,
                 'nextBundleIn': CATALOG_PAYOUT_BUNDLE_ROWS - remainder,

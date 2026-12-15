@@ -190,6 +190,21 @@ class WithdrawalTests(CreditTests):
 
 
 class PayoutTests(CreditTests):
+    def test_a_line_shows_what_was_typed_as_well_as_what_is_owed(self):
+        # A typist told they are owed 400 needs to see the row still sitting with a lead,
+        # otherwise the figure looks like a mistake rather than a queue.
+        self.queued(name='Accepted One')
+        self.queued(name='Accepted Two')
+        self.filed(name='Still Waiting')
+        response = self.client_for(self.admin).get(
+            '/api/v1/catalog/credits/', {'user': str(self.typist.pk)})
+        line = response.data['people'][0]
+        self.assertEqual(line['filed'], 3)
+        self.assertEqual(line['accepted'], 2)
+        self.assertEqual(line['waitingReview'], 1)
+        self.assertEqual(line['turnedDown'], 0)
+        self.assertEqual(line['openAmount'], 400.0)
+
     def test_fifty_accepted_rows_make_one_bundle_of_ten_thousand(self):
         for index in range(51):
             self.queued(name=f'Sunco 5L {index}')

@@ -120,18 +120,21 @@ def catalog_lanes_for_shop(shop: Shop) -> list:
 
 
 def _apply_lane_filter(products, *, niche: str = None, niches: list = None):
-    """Scope a catalogue queryset to a merchant's lanes, falling back when empty.
+    """Scope a catalogue queryset to a merchant's lanes, and stay inside them.
 
-    A lane with no seeded rows yet would hand that merchant an empty picker, so
-    an empty slice drops the filter and the whole catalogue shows. Lane filtering
-    therefore starts by itself the day a lane's data lands.
+    A lane that is not filed yet answers with nothing. Rescuing an empty slice by
+    dropping the filter showed a farm shop 200 handsets it cannot sell, and its
+    merchant read them as the platform's offer for their trade; an honest empty
+    picker is what the client is built to explain.
+
+    ``niche``/``niches`` left empty still means *no scope at all*: a shop the
+    section table cannot place keeps browsing everything, which is a different
+    claim from a lane that is simply not seeded yet.
     """
     if niche:
         return products.filter(niche=niche)
     if niches:
-        scoped = products.filter(niche__in=niches)
-        if scoped.exists():
-            return scoped
+        return products.filter(niche__in=niches)
     return products
 
 
@@ -144,6 +147,11 @@ def catalog_facets(*, shop: Shop = None, niche: str = None, niches: list = None)
 
     ``category_name``/``brand`` are deliberately not applied here — the rail must
     stay complete while one of them is selected.
+
+    ``lanes`` and ``rows`` tell the picker *why* it has nothing to show. An empty
+    result is either "this trade has no filed products yet" or "your filters matched
+    nothing", and those need different answers: the first points at adding the
+    product by hand, the second at clearing a filter.
     """
     if niches is None and shop is not None:
         niches = catalog_lanes_for_shop(shop)
@@ -159,6 +167,12 @@ def catalog_facets(*, shop: Shop = None, niche: str = None, niches: list = None)
         products.exclude(brand='').values('brand')
         .annotate(count=Count('id')).order_by('-count', 'brand')
     )
+    lane_keys = [niche] if niche else list(niches or [])
+    lanes = [
+        {'key': section.key, 'name': section.name, 'nameSw': section.name_sw}
+        for section in CatalogSection.objects.filter(
+            key__in=lane_keys, is_active=True).order_by('sort_order')
+    ]
     return {
         'categories': [
             {
@@ -169,16 +183,18 @@ def catalog_facets(*, shop: Shop = None, niche: str = None, niches: list = None)
             for row in categories
         ],
         'brands': [{'name': row['brand'], 'count': row['count']} for row in brands],
+        'lanes': lanes,
+        'rows': products.count(),
     }
 
 
 def _category_labels(products) -> dict:
     """Swahili label for each word the sliced rows carry, keyed lowercase.
 
-    Read off the slice rather than the requested lanes: when an unseeded lane
-    falls back to showing everything, the words from the other sections need
-    their labels too. Words no row carries, and words typed before any list
-    existed, come back unlabelled and the client shows the stored name.
+    Read off the slice rather than the requested lanes: a shop the section table
+    cannot place browses every vertical, and those words need their labels too.
+    Words no row carries, and words typed before any list existed, come back
+    unlabelled and the client shows the stored name.
     """
     niches = [niche for niche in products.values_list('niche', flat=True).distinct() if niche]
     sections = CatalogSection.objects.filter(is_active=True)

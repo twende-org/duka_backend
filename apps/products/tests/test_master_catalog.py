@@ -50,7 +50,7 @@ class MasterProductSelectorTests(TestCase):
             [],
         )
 
-    def test_niches_scope_the_picker_and_fall_back_when_the_lane_is_empty(self):
+    def test_niches_scope_the_picker_and_hold_even_when_a_lane_is_empty(self):
         catalog('Rice 5kg', brand='Local', category='Groceries', niche='grocery')
 
         # A lane with data is honoured.
@@ -63,12 +63,9 @@ class MasterProductSelectorTests(TestCase):
             {row.name for row in search_master_products(niches=['grocery', 'electronics'])},
             {'Spark 20', 'Galaxy A15', '18W Wall Charger', 'Rice 5kg'},
         )
-        # A lane with nothing seeded would hand the merchant an empty picker,
-        # so the filter drops and the whole catalogue shows instead.
-        self.assertEqual(
-            {row.name for row in search_master_products(niches=['kitchen'])},
-            {'Spark 20', 'Galaxy A15', '18W Wall Charger', 'Rice 5kg'},
-        )
+        # A lane with nothing filed stays empty: rescuing it with every other
+        # trade's rows is what put handsets in a farm shop's picker.
+        self.assertEqual(list(search_master_products(niches=['kitchen'])), [])
         # No lanes at all means no scoping either.
         self.assertEqual(
             {row.name for row in search_master_products(niches=[])},
@@ -548,7 +545,7 @@ class CatalogApiTests(TestCase):
             '/api/v1/master-products/', {'shopId': str(Shop.objects.create(name='Elsewhere').id)})
         self.assertEqual(response.status_code, 403)
 
-    def test_catalog_niches_param_scopes_and_falls_back(self):
+    def test_catalog_niches_param_never_widens_to_another_trade(self):
         catalog('Rice 5kg', brand='Local', category='Groceries', niche='grocery')
         shop_id = str(self.shop.id)
 
@@ -557,12 +554,12 @@ class CatalogApiTests(TestCase):
                                    {'shopId': shop_id, 'niches': 'grocery'})
         self.assertEqual([row['name'] for row in response.data['results']], ['Rice 5kg'])
 
-        # Repeated params and commas both work, and a lane with no seeded rows
-        # falls back to the full catalogue instead of an empty picker.
+        # Repeated params and commas both work, and a lane with nothing filed
+        # answers empty rather than handing over the catalogue it was scoped out of.
         response = self.client.get('/api/v1/master-products/',
                                    {'shopId': shop_id, 'niches': ['kitchen', 'phone']})
-        names = {row['name'] for row in response.data['results']}
-        self.assertEqual(names, {'Spark 20', 'Rice 5kg'})
+        self.assertEqual(response.data['results'], [])
+        self.assertEqual(response.data['count'], 0)
 
     def test_tap_to_add_returns_created_products(self):
         response = self.client.post('/api/v1/products/tap-to-add/', {

@@ -1,7 +1,9 @@
 from decimal import Decimal, InvalidOperation
 
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.core.exceptions import ValidationError
+from django.utils import timezone
 from .models import Inventory, InventoryMovement, MasterProduct, Product, Branch, Category, InventorySerialItem
 from .catalog_fields import fold_measures, name_anchor, product_columns_from_specs
 
@@ -115,6 +117,97 @@ def log_catalog_edit(row, user, action, before, after):
         action=action,
         before=before or {},
         after=after or {},
+    )
+
+
+# What the platform pays its typists: 10,000 TZS for every 50 products a lead accepts,
+# so one accepted row is worth 200. Both numbers read from settings so the rate can move
+# without a migration. The amount a credit carries never changes after it is minted —
+# an old statement has to keep adding up the way it did the day it was written.
+CATALOG_PAYOUT_BUNDLE_ROWS = int(getattr(settings, 'CATALOG_PAYOUT_BUNDLE_ROWS', 50))
+CATALOG_PAYOUT_BUNDLE_TZS = Decimal(str(getattr(settings, 'CATALOG_PAYOUT_BUNDLE_TZS', '10000')))
+CATALOG_PAYOUT_CURRENCY = getattr(settings, 'CATALOG_PAYOUT_CURRENCY', 'TZS')
+CATALOG_CREDIT_VALUE = (
+    CATALOG_PAYOUT_BUNDLE_TZS / Decimal(CATALOG_PAYOUT_BUNDLE_ROWS)
+).quantize(Decimal('0.01'))
+
+
+def bundle_split(count):
+    """How many whole bundles accepted rows make, and how many are left waiting."""
+    whole = int(count) // CATALOG_PAYOUT_BUNDLE_ROWS
+    return whole, int(count) - whole * CATALOG_PAYOUT_BUNDLE_ROWS
+
+
+def grant_catalog_credit(row, lead):
+    """Record what is owed for one row a lead has just accepted.
+
+    Only the publish door calls this and the sum is worked out here, never accepted
+    from a client. Four cases owe nothing, each one a way a piecework scheme leaks
+    money if it is left to luck:
+
+    * the row did not come off the typing desk — a spreadsheet upload of two thousand
+      rows would otherwise pay one name for every one of them;
+    * nobody's name is on it, which is true of every row filed before the queue existed;
+    * the approver is the filer: a lead is already blocked from that, a superuser is not;
+    * the row was accepted before, so a second publish is not a second payday.
+    """
+    from .models import CatalogCredit
+
+    if not row.credit_eligible or not row.submitted_by:
+        return None
+    if row.submitted_by == str(getattr(lead, 'pk', '')):
+        return None
+
+    credit, created = CatalogCredit.objects.get_or_create(
+        master_product=row,
+        earner=row.submitted_by,
+        defaults={
+            'earner_email': row.submitted_by_email,
+            'amount': CATALOG_CREDIT_VALUE,
+            'currency': CATALOG_PAYOUT_CURRENCY,
+            'filed_at': row.submitted_at,
+            'decided_by': str(getattr(lead, 'pk', '') or ''),
+            'decided_by_email': getattr(lead, 'email', '') or getattr(lead, 'username', '') or '',
+            'decided_at': row.published_at or timezone.now(),
+        },
+    )
+    if created:
+        return credit
+    if credit.status == 'void':
+        # A lead who turns a row down and then accepts it after all owes the same money
+        # they cancelled — one row is still one payday, but a late approval must not be
+        # an unpaid one. Paid credits are never touched from here.
+        credit.status = 'open'
+        credit.void_reason = ''
+        credit.voided_at = None
+        credit.decided_by = str(getattr(lead, 'pk', '') or '')
+        credit.decided_by_email = getattr(lead, 'email', '') or getattr(lead, 'username', '') or ''
+        credit.decided_at = row.published_at or timezone.now()
+        credit.save(update_fields=[
+            'status', 'void_reason', 'voided_at', 'decided_by', 'decided_by_email',
+            'decided_at', 'updated_at',
+        ])
+        return credit
+    return None
+
+
+def void_catalog_credits(row, user, reason):
+    """Cancel whatever is still unpaid when a lead withdraws their approval.
+
+    Paid money is left alone and settled by hand: clawing it back with a silent
+    database edit is how a statement stops matching the till. Rows that were merely
+    switched off do not reach here, because switching a shelf is housekeeping and not
+    a verdict on somebody's typing.
+    """
+    from .models import CatalogCredit
+
+    return CatalogCredit.objects.filter(master_product=row, status='open').update(
+        status='void',
+        void_reason=reason,
+        voided_at=timezone.now(),
+        updated_at=timezone.now(),
+        decided_by=str(getattr(user, 'pk', '') or ''),
+        decided_by_email=getattr(user, 'email', '') or getattr(user, 'username', '') or '',
     )
 
 

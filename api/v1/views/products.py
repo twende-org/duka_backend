@@ -1,5 +1,6 @@
 from collections import Counter
 from datetime import timedelta
+from decimal import Decimal
 
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
@@ -10,12 +11,13 @@ from rest_framework.throttling import ScopedRateThrottle, UserRateThrottle
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
 
 from apps.products.models import (
     Product, Category, MerchantCategory, Inventory, InventoryMovement, StockTransfer,
-    CatalogCategory, CatalogEdit, CatalogSection, MasterProduct, InventorySerialItem,
+    CatalogCategory, CatalogEdit, CatalogSection, CatalogCredit, MasterProduct, InventorySerialItem,
 )
 from api.v1.serializers.products import (
     ProductSerializer, CategorySerializer, MerchantCategorySerializer,
@@ -24,13 +26,16 @@ from api.v1.serializers.products import (
     SerialItemSerializer, SerialBulkAddSerializer,
 )
 from apps.products.services import (
-    adjust_inventory, bulk_import_products, bulk_tap_to_add_products,
+    CATALOG_CREDIT_VALUE, CATALOG_PAYOUT_BUNDLE_ROWS, CATALOG_PAYOUT_BUNDLE_TZS,
+    CATALOG_PAYOUT_CURRENCY, adjust_inventory, bulk_import_products,
+    bulk_tap_to_add_products, bundle_split,
     catalog_barcode_clash, catalog_clash_payload, catalog_name_clash,
-    catalog_snapshot, log_catalog_edit, register_serial_items,
+    catalog_snapshot, grant_catalog_credit, log_catalog_edit, register_serial_items,
+    void_catalog_credits,
 )
 from apps.products.selectors import catalog_facets, search_master_products
 # pyrefly: ignore [missing-import]
-from apps.core.permissions import IsCatalogCurator, IsCatalogLead
+from apps.core.permissions import IsCatalogCurator, IsCatalogLead, IsPlatformAdmin
 # pyrefly: ignore [missing-import]
 from apps.core.catalog_policy import (
     CATALOG_UNDO_WINDOW_DAYS, CURATOR_DAILY_WRITE_CAP, can_read_section, can_write_section,
@@ -38,6 +43,7 @@ from apps.core.catalog_policy import (
     writes_left_today,
 )
 from apps.shops.models import Branch, Shop
+from apps.users.models import User
 from apps.shops.services import ensure_main_branch
 from apps.shops.permissions import ShopScopedQuerysetMixin, assert_shop_access, MANAGEMENT_ROLES
 from apps.core.legacy import LegacyLookupMixin, filter_by_ref, resolve_legacy_pk
@@ -428,6 +434,10 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
             submitted_by=str(user.pk),
             submitted_by_email=user.email or user.username or '',
             submitted_at=timezone.now(),
+            # A row typed here by a signed-in person is the only kind that can ever
+            # be worth money. Uploads and pre-queue rows keep the default and pay
+            # nothing, whoever ran them.
+            credit_eligible=True,
         )
         log_catalog_edit(row, user, 'created', {}, catalog_snapshot(row))
 
@@ -493,17 +503,22 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
         self._require_not_own_row(row, request.user, 'publish')
         if row.is_active and row.review_status == 'approved':
             raise DRFValidationError({'detail': 'This row is already live.'})
-        before = catalog_snapshot(row)
-        row.is_active = True
-        row.review_status = 'approved'
-        row.published_by = str(request.user.pk)
-        row.published_by_email = request.user.email or request.user.username or ''
-        row.published_at = timezone.now()
-        row.save(update_fields=[
-            'is_active', 'review_status', 'published_by', 'published_by_email',
-            'published_at', 'updated_at',
-        ])
-        log_catalog_edit(row, request.user, 'published', before, catalog_snapshot(row))
+        with transaction.atomic():
+            before = catalog_snapshot(row)
+            row.is_active = True
+            row.review_status = 'approved'
+            row.published_by = str(request.user.pk)
+            row.published_by_email = request.user.email or request.user.username or ''
+            row.published_at = timezone.now()
+            row.save(update_fields=[
+                'is_active', 'review_status', 'published_by', 'published_by_email',
+                'published_at', 'updated_at',
+            ])
+            log_catalog_edit(row, request.user, 'published', before, catalog_snapshot(row))
+            # The debt is created in this same save, so a row can never go live with
+            # nobody owed for it — and never afterwards, so nothing a row goes through
+            # later can change what this approval promised.
+            grant_catalog_credit(row, request.user)
         return Response(self.get_serializer(row).data)
 
     @action(detail=True, methods=['post'])
@@ -511,15 +526,20 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
         """Send a filed row back: off the shelf, kept for the person who typed it."""
         row = self.get_object()
         self._require_lead(request.user)
-        before = catalog_snapshot(row)
-        row.is_active = False
-        row.review_status = 'rejected'
-        row.published_by = ''
-        row.published_at = None
-        row.save(update_fields=[
-            'is_active', 'review_status', 'published_by', 'published_at', 'updated_at',
-        ])
-        log_catalog_edit(row, request.user, 'rejected', before, catalog_snapshot(row))
+        with transaction.atomic():
+            before = catalog_snapshot(row)
+            row.is_active = False
+            row.review_status = 'rejected'
+            row.published_by = ''
+            row.published_at = None
+            row.save(update_fields=[
+                'is_active', 'review_status', 'published_by', 'published_at', 'updated_at',
+            ])
+            log_catalog_edit(row, request.user, 'rejected', before, catalog_snapshot(row))
+            # A row whose approval has been taken back is not owed anything, so the
+            # unpaid credit goes with it. Anything already paid for stays paid and is
+            # settled between two people, not by a silent edit to somebody's payslip.
+            void_catalog_credits(row, request.user, 'Approval withdrawn')
         return Response(self.get_serializer(row).data)
 
     @action(detail=True, methods=['post'])
@@ -863,6 +883,199 @@ class CatalogEditListView(APIView):
                 'after': edit.after,
             })
         return Response({'edits': rows})
+
+
+class CatalogCreditListView(APIView):
+    """``GET /api/v1/catalog/credits/?user=&status=&days=`` — what the typing team has earned.
+
+    Two answers in one call: a line per person (rows accepted, rows still unpaid, the
+    money they add up to, and how close that leaves them to a bundle of 50), and the
+    rows behind them. The second half is what makes the first half arguable — someone
+    told they earned 62,000 is entitled to see which 31 products bought it.
+
+    Money of the platform's own is not the curators' business, so this is gated on the
+    admin door rather than the catalogue one.
+    """
+
+    permission_classes = [IsAuthenticated, IsPlatformAdmin]
+
+    def get(self, request):
+        try:
+            days = int(request.query_params.get('days') or 0)
+        except ValueError:
+            raise DRFValidationError({'days': 'Use a whole number of days.'})
+
+        credits = CatalogCredit.objects.select_related('master_product')
+        if days > 0:
+            credits = credits.filter(created_at__gte=timezone.now() - timedelta(days=days))
+        person = first_param(request.query_params, 'user', 'earner')
+        if person:
+            credits = credits.filter(Q(earner=person) | Q(earner_email__iexact=person))
+        status_filter = (request.query_params.get('status') or '').strip()
+        if status_filter:
+            if status_filter not in {'open', 'paid', 'void'}:
+                raise DRFValidationError({'status': 'Use open, paid or void.'})
+            credits = credits.filter(status=status_filter)
+
+        people = {}
+        rows = []
+        for credit in credits.order_by('created_at')[:2000]:
+            tally = people.setdefault(credit.earner, {
+                'earner': credit.earner,
+                'earnerEmail': credit.earner_email,
+                'open': 0, 'paid': 0, 'void': 0,
+                'openAmount': Decimal('0'), 'paidAmount': Decimal('0'),
+            })
+            tally[credit.status] += 1
+            if credit.status == 'open':
+                tally['openAmount'] += credit.amount
+            elif credit.status == 'paid':
+                tally['paidAmount'] += credit.amount
+            rows.append({
+                'id': str(credit.pk),
+                'earner': credit.earner,
+                'earnerEmail': credit.earner_email,
+                'amount': float(credit.amount),
+                'currency': credit.currency,
+                'status': credit.status,
+                'masterProductId': str(credit.master_product_id),
+                'rowName': str(credit.master_product),
+                'filedAt': credit.filed_at,
+                'decidedAt': credit.decided_at,
+                'decidedByEmail': credit.decided_by_email,
+                'paidAt': credit.paid_at,
+                'paymentReference': credit.payment_reference,
+                'voidReason': credit.void_reason,
+                'createdAt': credit.created_at,
+            })
+
+        lines = []
+        for tally in people.values():
+            whole, remainder = bundle_split(tally['open'])
+            lines.append({
+                **tally,
+                'openAmount': float(tally['openAmount']),
+                'paidAmount': float(tally['paidAmount']),
+                'bundlesReady': whole,
+                'waitingRows': remainder,
+                'nextBundleIn': CATALOG_PAYOUT_BUNDLE_ROWS - remainder,
+            })
+        lines.sort(key=lambda line: (-line['openAmount'], line['earnerEmail'] or line['earner']))
+
+        return Response({
+            'people': lines,
+            'credits': rows,
+            'rate': {
+                'bundleRows': CATALOG_PAYOUT_BUNDLE_ROWS,
+                'bundleAmount': float(CATALOG_PAYOUT_BUNDLE_TZS),
+                'rowValue': float(CATALOG_CREDIT_VALUE),
+                'currency': CATALOG_PAYOUT_CURRENCY,
+            },
+        })
+
+
+class CatalogCreditPayView(APIView):
+    """``POST /api/v1/catalog/credits/pay/`` — settle one person's bundle.
+
+    Paying a person is a human act with a receipt, not a side effect of a page load,
+    so the reference goes down with the amount: who marked it settled, when, and what
+    to quote when the money is questioned later. Nothing is ever deleted here — a credit
+    only changes state — and 50 accepted rows is the floor unless the owner says plainly
+    that this is a final settlement and the leftover rows are being paid up too.
+    """
+
+    permission_classes = [IsAuthenticated, IsPlatformAdmin]
+
+    @staticmethod
+    def _resolve_earner(ref):
+        """Turn whatever the admin screen holds into the id the credits are filed under.
+
+        A credit stores the account id, the same way the row stores who filed it, so the
+        record outlives the account. But a person is known by their email to everyone
+        reading a statement, and a payout door that only accepts an unreadable uuid is a
+        door that gets a wrong name and pays the wrong person.
+        """
+        try:
+            pk = User.objects.filter(
+                Q(pk=ref) | Q(email__iexact=ref) | Q(username=ref),
+            ).values_list('pk', flat=True).first()
+        except (ValidationError, ValueError):
+            pk = None
+        if pk:
+            return str(pk)
+        return CatalogCredit.objects.filter(
+            Q(earner=ref) | Q(earner_email__iexact=ref),
+        ).values_list('earner', flat=True).first()
+
+    def post(self, request):
+        ref = (request.data.get('earner') or '').strip()
+        reference = (request.data.get('reference') or '').strip()
+        if not ref:
+            raise DRFValidationError({'earner': 'Name the person being paid.'})
+        if not reference:
+            raise DRFValidationError({'reference': 'Record the payment reference or method.'})
+        earner = self._resolve_earner(ref)
+        if not earner:
+            raise DRFValidationError({'earner': f'No catalogue work on record for {ref}.'})
+
+        requested = request.data.get('rows')
+        final = bool(request.data.get('final'))
+        if requested is not None:
+            try:
+                rows = int(requested)
+            except (TypeError, ValueError):
+                raise DRFValidationError({'rows': 'Use a whole number of rows.'})
+            if rows < 1:
+                raise DRFValidationError({'rows': 'Pay at least one row.'})
+        else:
+            rows = CATALOG_PAYOUT_BUNDLE_ROWS
+
+        with transaction.atomic():
+            open_credits = list(
+                CatalogCredit.objects.select_for_update().filter(
+                    earner=earner, status='open',
+                ).order_by('created_at')
+            )
+            if not open_credits:
+                raise DRFValidationError({'detail': 'Nothing unpaid for this person.'})
+            if not final and len(open_credits) < CATALOG_PAYOUT_BUNDLE_ROWS:
+                _, remainder = bundle_split(len(open_credits))
+                raise DRFValidationError({
+                    'detail': (
+                        f'{len(open_credits)} accepted rows is short of a bundle of '
+                        f'{CATALOG_PAYOUT_BUNDLE_ROWS}. Send final:true if you are settling '
+                        f'these {remainder} rows out early.'
+                    ),
+                })
+            if final:
+                # Leaving the company settles everything outstanding at once, bundle or
+                # not — the alternative is rows that can never reach 50 and so are
+                # owed forever.
+                rows = len(open_credits)
+            if rows > len(open_credits):
+                raise DRFValidationError({
+                    'rows': f'They have {len(open_credits)} rows unpaid, not {rows}.',
+                })
+
+            settling = open_credits[:rows]
+            now = timezone.now()
+            total = sum((credit.amount for credit in settling), Decimal('0'))
+            CatalogCredit.objects.filter(pk__in=[c.pk for c in settling]).update(
+                status='paid',
+                paid_at=now,
+                paid_by=str(request.user.pk),
+                paid_by_email=request.user.email or request.user.username or '',
+                payment_reference=reference,
+                updated_at=now,
+            )
+
+        return Response({
+            'rows': len(settling),
+            'amount': float(total),
+            'currency': settling[0].currency,
+            'reference': reference,
+            'leftWaiting': len(open_credits) - len(settling),
+        })
 
 
 class CategoryViewSet(LegacyLookupMixin, ShopScopedQuerysetMixin, viewsets.ModelViewSet):

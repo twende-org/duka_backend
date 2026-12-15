@@ -10,6 +10,7 @@ from api.v1.views.products import (
     MasterProductSearchView, MasterProductFacetsView,
     CatalogMasterProductViewSet, CatalogSectionListView,
     CatalogCategoryListView, CatalogCategoryDetailView, CatalogEditListView,
+    CatalogCreditListView, CatalogCreditPayView,
     CatalogAiDraftView,
 )
 from api.v1.views.transfers import B2BStockTransferViewSet
@@ -241,5 +242,9 @@ urlpatterns = [
     # own act, so the cap, the audit trail and the author-cannot-approve rule still apply.
     path('catalog/ai-draft/', CatalogAiDraftView.as_view(), name='catalog-ai-draft'),
     path('catalog/edits/', CatalogEditListView.as_view(), name='catalog-edits'),
+    # Who filed what and what it is worth: 10,000 TZS per 50 rows a lead accepted.
+    # Platform money, so these answer to the admin door rather than the curator one.
+    path('catalog/credits/', CatalogCreditListView.as_view(), name='catalog-credits'),
+    path('catalog/credits/pay/', CatalogCreditPayView.as_view(), name='catalog-credits-pay'),
     path('', include(router.urls)),
 ]

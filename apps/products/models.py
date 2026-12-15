@@ -178,6 +178,12 @@ class MasterProduct(CoreModel):
     published_by = models.CharField(max_length=128, blank=True, default='')
     published_by_email = models.CharField(max_length=255, blank=True, default='')
     published_at = models.DateTimeField(null=True, blank=True)
+    # Only a row typed by a signed-in person at the desk can earn anything. Rows
+    # that arrived by spreadsheet, or that predate the review queue, stay False for
+    # good: crediting a bulk upload would pay one name for thousands of rows nobody
+    # typed. The default is what makes the money side safe — a credit exists only
+    # when the filing door asks for it.
+    credit_eligible = models.BooleanField(default=False)
 
     class Meta:
         ordering = ['name']
@@ -220,6 +226,70 @@ class CatalogEdit(CoreModel):
 
     def __str__(self):
         return f'{self.action} {self.master_product_id} by {self.editor_email or self.editor}'
+
+
+class CatalogCredit(CoreModel):
+    """What the platform owes one person for one catalogue row it accepted.
+
+    The rate is 10,000 TZS per 50 approved products, so an accepted row is worth 200
+    and a payout is released once a person has gathered a bundle of 50; whatever is
+    left over waits for the next one instead of being thrown away.
+
+    A credit is minted by the server at the moment a lead publishes — never by a
+    client posting an amount, and never counted up afterwards. That order is the whole
+    point: if the tally were recomputed at pay time, a later rate change, a re-publish
+    or a withdrawn row would quietly rewrite money you already promised somebody. The
+    value is stamped here instead, so a statement read in March still adds up the way
+    it did in November.
+
+    Like ``CatalogEdit``, the person is held as text rather than a link: what someone
+    earned has to stay on the record after their account is gone.
+    """
+
+    STATUS_CHOICES = (
+        ('open', 'Waiting for a payout'),
+        ('paid', 'Paid'),
+        ('void', 'Cancelled'),
+    )
+
+    # PROTECT, not CASCADE: a row that somebody is owed money for cannot be deleted
+    # out from under them. The curation API already only switches rows off, so this
+    # costs nothing in practice and stops an accidental hard delete erasing a debt.
+    master_product = models.ForeignKey(
+        MasterProduct, on_delete=models.PROTECT, related_name='credits',
+    )
+    earner = models.CharField(max_length=128, db_index=True)
+    earner_email = models.CharField(max_length=255, blank=True, default='')
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    currency = models.CharField(max_length=8, default='TZS')
+    status = models.CharField(max_length=8, choices=STATUS_CHOICES, default='open', db_index=True)
+    # Copied from the row rather than read through it, so a credit still says who
+    # accepted it and when after the row is edited or published a second time.
+    filed_at = models.DateTimeField(null=True, blank=True)
+    decided_by = models.CharField(max_length=128, blank=True, default='')
+    decided_by_email = models.CharField(max_length=255, blank=True, default='')
+    decided_at = models.DateTimeField(null=True, blank=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
+    paid_by = models.CharField(max_length=128, blank=True, default='')
+    paid_by_email = models.CharField(max_length=255, blank=True, default='')
+    payment_reference = models.CharField(max_length=128, blank=True, default='')
+    void_reason = models.CharField(max_length=255, blank=True, default='')
+    voided_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        verbose_name_plural = 'catalogue credits'
+        constraints = [
+            # One row pays one person once, however many times it is published,
+            # restored and switched off again.
+            models.UniqueConstraint(
+                fields=['master_product', 'earner'],
+                name='unique_catalog_credit_per_row_and_person',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.amount} {self.currency} to {self.earner_email or self.earner} for row {self.master_product_id}'
 
 
 class Product(CoreModel):

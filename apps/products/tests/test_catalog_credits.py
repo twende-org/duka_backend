@@ -1,14 +1,18 @@
 """What the platform owes its typists, and the ways it refuses to owe.
 
-The rate is 10,000 TZS per 50 products a lead accepts, so a row typed by hand carries 200.
-A row that came off a photo carries 100, because the platform paid for the model call that
-read it. Money is created by the publish decision and by nothing else, which makes the tests
-below the interesting ones: each describes a way a piecework scheme quietly pays for
+The rate is 10,000 TZS per 100 products a lead accepts, so a row typed by hand carries 100.
+A row that came off a photo carries half that, because the platform paid for the model call
+that read it. Money is created by the publish decision and by nothing else, which makes the
+tests below the interesting ones: each describes a way a piecework scheme quietly pays for
 work nobody did, or fails to pay for work somebody did.
 
-The bundle of 51 is minted through the service rather than 51 posts to the filing door
-on purpose — the typing cap is a real limit and a test should not spend it proving
-arithmetic.
+A bundle is minted through the service rather than a hundred posts to the filing door on
+purpose — the typing cap and the write throttle are real limits, and a test should not spend
+them proving arithmetic.
+
+Almost every money figure reads off the same settings the pay door uses. Only
+``test_one_row_is_a_hundredth_of_a_bundle`` pins literal numbers, because that is the test
+whose job is to notice if the arithmetic itself breaks.
 """
 from datetime import timedelta
 from decimal import Decimal
@@ -19,10 +23,17 @@ from rest_framework.test import APIClient
 
 from apps.products.models import CatalogAiDraft, CatalogCredit, CatalogSection, MasterProduct
 from apps.products.services import (
-    CATALOG_CREDIT_VALUE, bundle_split, grant_catalog_credit, record_ai_drafts,
+    CATALOG_AI_CREDIT_VALUE, CATALOG_CREDIT_VALUE, CATALOG_PAYOUT_BUNDLE_ROWS,
+    bundle_split, grant_catalog_credit, record_ai_drafts,
 )
 from apps.users.models import User
 from django.test import TestCase
+
+# Money as this deployment states it, so a rate change moves the scheme rather than
+# breaking thirty assertions that were only ever describing it.
+BUNDLE = CATALOG_PAYOUT_BUNDLE_ROWS
+ROW = int(CATALOG_CREDIT_VALUE)
+AI_ROW = int(CATALOG_AI_CREDIT_VALUE)
 
 
 def account(username, **flags):
@@ -74,7 +85,7 @@ class CreditTests(TestCase):
         return row
 
     def queued(self, **kwargs):
-        """A row already accepted, built straight on the table so a test need not file 50 of them."""
+        """A row already accepted, built straight on the table so a test need not file a bundle of them."""
         row = MasterProduct.objects.create(
             name=kwargs.pop('name', 'Sunco 5L'), brand='Sunco', category_name='Cooking Oil',
             section=self.food, niche='food', is_active=True, review_status='approved',
@@ -89,9 +100,10 @@ class CreditTests(TestCase):
 
 
 class MintingTests(CreditTests):
-    def test_one_row_is_worth_a_fiftieth_of_a_bundle(self):
-        self.assertEqual(CATALOG_CREDIT_VALUE, Decimal('200.00'))
-        self.assertEqual(bundle_split(137), (2, 37))
+    def test_one_row_is_a_hundredth_of_a_bundle(self):
+        self.assertEqual(CATALOG_CREDIT_VALUE, Decimal('100.00'))
+        self.assertEqual(CATALOG_AI_CREDIT_VALUE, Decimal('50.00'))
+        self.assertEqual(bundle_split(137), (1, 37))
 
     def test_typing_alone_owes_nothing(self):
         # Filing is a request for a decision, not a completed job: the row is still
@@ -103,7 +115,7 @@ class MintingTests(CreditTests):
         row = self.published()
         credit = self.credits().get()
         self.assertEqual(credit.master_product_id, row.pk)
-        self.assertEqual(credit.amount, Decimal('200.00'))
+        self.assertEqual(credit.amount, Decimal(ROW))
         self.assertEqual(credit.currency, 'TZS')
         self.assertEqual(credit.status, 'open')
         self.assertEqual(credit.earner_email, 'credit-typist@example.com')
@@ -193,7 +205,7 @@ class WithdrawalTests(CreditTests):
 
 class PayoutTests(CreditTests):
     def test_a_line_shows_what_was_typed_as_well_as_what_is_owed(self):
-        # A typist told they are owed 400 needs to see the row still sitting with a lead,
+        # A typist told they are owed money needs to see the row still sitting with a lead,
         # otherwise the figure looks like a mistake rather than a queue.
         self.queued(name='Accepted One')
         self.queued(name='Accepted Two')
@@ -205,22 +217,23 @@ class PayoutTests(CreditTests):
         self.assertEqual(line['accepted'], 2)
         self.assertEqual(line['waitingReview'], 1)
         self.assertEqual(line['turnedDown'], 0)
-        self.assertEqual(line['openAmount'], 400.0)
+        self.assertEqual(line['openAmount'], float(ROW * 2))
 
-    def test_fifty_accepted_rows_make_one_bundle_of_ten_thousand(self):
-        for index in range(51):
+    def test_a_hundred_accepted_rows_make_one_bundle_of_ten_thousand(self):
+        for index in range(BUNDLE + 1):
             self.queued(name=f'Sunco 5L {index}')
         response = self.client_for(self.admin).get(
             '/api/v1/catalog/credits/', {'user': str(self.typist.pk)})
         line = response.data['people'][0]
-        self.assertEqual(line['open'], 51)
-        self.assertEqual(line['openAmount'], 10200.0)
+        self.assertEqual(line['open'], BUNDLE + 1)
+        self.assertEqual(line['openAmount'], float((BUNDLE + 1) * ROW))
         self.assertEqual(line['bundlesReady'], 1)
         self.assertEqual(line['waitingRows'], 1)
-        self.assertEqual(line['nextBundleIn'], 49)
+        self.assertEqual(line['nextBundleIn'], BUNDLE - 1)
         self.assertEqual(response.data['rate'], {
-            'bundleRows': 50, 'bundleAmount': 10000.0, 'rowValue': 200.0,
-            'aiBundleAmount': 5000.0, 'aiRowValue': 100.0, 'currency': 'TZS',
+            'bundleRows': BUNDLE, 'bundleAmount': float(BUNDLE * ROW), 'rowValue': float(ROW),
+            'aiBundleAmount': float(BUNDLE * AI_ROW), 'aiRowValue': float(AI_ROW),
+            'currency': 'TZS',
         })
 
     def test_a_short_bundle_is_refused_and_nothing_changes(self):
@@ -233,15 +246,15 @@ class PayoutTests(CreditTests):
         self.assertEqual(self.credits().get().status, 'open')
 
     def test_settling_a_bundle_leaves_the_remainder_waiting(self):
-        for index in range(60):
+        for index in range(BUNDLE + 10):
             self.queued(name=f'Sunco 5L {index}')
         response = self.client_for(self.admin).post('/api/v1/catalog/credits/pay/', {
-            'earner': str(self.typist.pk), 'rows': 50, 'reference': 'TPA-998877',
+            'earner': str(self.typist.pk), 'rows': BUNDLE, 'reference': 'TPA-998877',
         }, format='json')
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data['amount'], 10000.0)
+        self.assertEqual(response.data['amount'], float(BUNDLE * ROW))
         self.assertEqual(response.data['leftWaiting'], 10)
-        self.assertEqual(self.credits().filter(status='paid').count(), 50)
+        self.assertEqual(self.credits().filter(status='paid').count(), BUNDLE)
         paid = self.credits().filter(status='paid').first()
         self.assertEqual(paid.payment_reference, 'TPA-998877')
         self.assertEqual(paid.paid_by_email, 'credit-admin@example.com')
@@ -253,7 +266,7 @@ class PayoutTests(CreditTests):
             'earner': str(self.typist.pk), 'reference': 'MP-EXIT', 'final': True,
         }, format='json')
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data['amount'], 200.0)
+        self.assertEqual(response.data['amount'], float(ROW))
 
     def test_paying_by_email_reaches_the_same_person(self):
         self.queued(name='One Accepted Row')
@@ -321,16 +334,16 @@ class OwnTallyTests(CreditTests):
         response = self.as_typist.get(self.MINE)
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data['me']['open'], 3)
-        self.assertEqual(response.data['me']['openAmount'], 600.0)
+        self.assertEqual(response.data['me']['openAmount'], float(ROW * 3))
         self.assertEqual(response.data['me']['bundlesReady'], 0)
-        self.assertEqual(response.data['me']['nextBundleIn'], 47)
-        self.assertEqual(response.data['rate']['bundleAmount'], 10000.0)
+        self.assertEqual(response.data['me']['nextBundleIn'], BUNDLE - 3)
+        self.assertEqual(response.data['rate']['bundleAmount'], float(BUNDLE * ROW))
 
     def test_the_desk_agrees_with_the_number_the_owner_pays(self):
-        for index in range(52):
+        for index in range(BUNDLE + 2):
             self.queued(name=f'Sunco 5L {index}')
         self.client_for(self.admin).post('/api/v1/catalog/credits/pay/', {
-            'earner': str(self.typist.pk), 'rows': 50, 'reference': 'MP-1',
+            'earner': str(self.typist.pk), 'rows': BUNDLE, 'reference': 'MP-1',
         }, format='json')
         mine = self.as_typist.get(self.MINE).data['me']
         board = self.client_for(self.admin).get(
@@ -354,7 +367,7 @@ class OwnTallyTests(CreditTests):
         self.published(name='My Row')
         response = self.as_typist.get(self.MINE, {'user': str(other.pk)})
         self.assertEqual(response.data['me']['earner'], str(self.typist.pk))
-        self.assertEqual(response.data['me']['openAmount'], 200.0)
+        self.assertEqual(response.data['me']['openAmount'], float(ROW))
         self.assertTrue({row['earner'] for row in response.data['credits']} == {str(self.typist.pk)})
 
     def test_typing_with_no_decision_yet_still_shows_the_work(self):
@@ -368,7 +381,7 @@ class OwnTallyTests(CreditTests):
         self.assertEqual(me['waitingReview'], 2)
         self.assertEqual(me['accepted'], 0)
         self.assertEqual(me['openAmount'], 0.0)
-        self.assertEqual(me['nextBundleIn'], 50)
+        self.assertEqual(me['nextBundleIn'], BUNDLE)
         self.assertEqual(response.data['credits'], [])
 
     def test_a_turned_down_row_appears_as_cancelled_not_missing(self):
@@ -376,7 +389,7 @@ class OwnTallyTests(CreditTests):
         self.as_lead.post(f'/api/v1/catalog/master-products/{row.pk}/reject/')
         me = self.as_typist.get(self.MINE).data['me']
         self.assertEqual(me['void'], 1)
-        self.assertEqual(me['voidAmount'], 200.0)
+        self.assertEqual(me['voidAmount'], float(ROW))
         self.assertEqual(me['open'], 0)
 
     def test_money_already_paid_is_counted_apart_from_money_still_owed(self):
@@ -386,7 +399,7 @@ class OwnTallyTests(CreditTests):
         }, format='json')
         me = self.as_typist.get(self.MINE).data['me']
         self.assertEqual(me['paid'], 1)
-        self.assertEqual(me['paidAmount'], 200.0)
+        self.assertEqual(me['paidAmount'], float(ROW))
         self.assertEqual(me['openAmount'], 0.0)
 
     def test_the_desk_cannot_settle_anything(self):
@@ -413,7 +426,7 @@ class OwnTallyTests(CreditTests):
 
 
 class AiRateTests(CreditTests):
-    """Two rates, one queue: typing pays 200 a row, the camera pays 100.
+    """Two rates, one queue: typing pays a hundred a row, the camera pays half that.
 
     The discount exists because a photo costs the platform an OpenRouter call, so the
     question each of these tests answers is the same one: can the cheaper rate be dodged,
@@ -428,14 +441,14 @@ class AiRateTests(CreditTests):
 
     def test_typing_by_hand_still_pays_the_full_rate(self):
         self.published(name='Typed By Hand Only')
-        self.assertEqual(self.credits().get().amount, Decimal('200.00'))
+        self.assertEqual(self.credits().get().amount, Decimal(ROW))
 
     def test_a_row_that_came_off_a_photo_pays_half(self):
         self.photographed('Sunco 5L')
         row = self.filed(name='Sunco 5L')
         self.assertTrue(row.filed_via_ai)
         self.as_lead.post(f'/api/v1/catalog/master-products/{row.pk}/publish/')
-        self.assertEqual(self.credits().get().amount, Decimal('100.00'))
+        self.assertEqual(self.credits().get().amount, Decimal(AI_ROW))
 
     def test_the_desk_does_not_have_to_admit_that_it_used_the_camera(self):
         # Nothing here depends on the client confessing: the match is against the drafts
@@ -467,7 +480,7 @@ class AiRateTests(CreditTests):
         row = MasterProduct.objects.get(pk=response.data['id'])
         self.assertFalse(row.filed_via_ai)
         self.as_lead.post(f'/api/v1/catalog/master-products/{row.pk}/publish/')
-        self.assertEqual(self.credits().get().amount, Decimal('200.00'))
+        self.assertEqual(self.credits().get().amount, Decimal(ROW))
 
     def test_a_photo_read_days_ago_does_not_discount_typed_work(self):
         self.photographed('Sunco 5L')
@@ -475,23 +488,23 @@ class AiRateTests(CreditTests):
         row = self.filed(name='Sunco 5L')
         self.assertFalse(row.filed_via_ai)
 
-    def test_fifty_photo_rows_make_a_bundle_of_five_thousand(self):
-        # The bundle is still 50 rows of accepted work — the cadence does not change, only
-        # what each row is worth, which is why the pay door sums the rows it settles. Minted
-        # through the service like every other bundle here: 50 posts would spend the filing
-        # throttle to prove arithmetic.
-        for index in range(50):
+    def test_a_hundred_photo_rows_make_a_bundle_of_five_thousand(self):
+        # The bundle is the same count of accepted rows as typing — the cadence does not
+        # change, only what each row is worth, which is why the pay door sums the rows it
+        # settles. Minted through the service like every other bundle here: that many posts
+        # would spend the filing throttle to prove arithmetic.
+        for index in range(BUNDLE):
             self.queued(name=f'Camera Carton {index}', filed_via_ai=True)
         line = self.client_for(self.admin).get(
             '/api/v1/catalog/credits/', {'user': str(self.typist.pk)},
         ).data['people'][0]
-        self.assertEqual((line['open'], line['openAi'], line['openManual']), (50, 50, 0))
-        self.assertEqual(line['openAmount'], 5000.0)
+        self.assertEqual((line['open'], line['openAi'], line['openManual']), (BUNDLE, BUNDLE, 0))
+        self.assertEqual(line['openAmount'], float(BUNDLE * AI_ROW))
         self.assertEqual(line['bundlesReady'], 1)
         receipt = self.client_for(self.admin).post('/api/v1/catalog/credits/pay/', {
-            'earner': str(self.typist.pk), 'rows': 50, 'reference': 'MP-AI-BUNDLE',
+            'earner': str(self.typist.pk), 'rows': BUNDLE, 'reference': 'MP-AI-BUNDLE',
         }, format='json')
-        self.assertEqual(receipt.data['amount'], 5000.0)
+        self.assertEqual(receipt.data['amount'], float(BUNDLE * AI_ROW))
 
     def test_a_mix_of_the_two_pays_each_row_at_its_own_rate(self):
         self.photographed('Camera Oil 5L')
@@ -502,7 +515,7 @@ class AiRateTests(CreditTests):
         line = self.client_for(self.admin).get(
             '/api/v1/catalog/credits/', {'user': str(self.typist.pk)},
         ).data['people'][0]
-        self.assertEqual(line['openAmount'], 300.0)
+        self.assertEqual(line['openAmount'], float(ROW + AI_ROW))
         self.assertEqual(line['openAi'], 1)
         self.assertEqual(line['openManual'], 1)
         self.assertEqual(line['filedAi'], 1)
@@ -516,13 +529,16 @@ class AiRateTests(CreditTests):
             self.as_lead.post(f'/api/v1/catalog/master-products/{row.pk}/publish/')
         rows = self.as_typist.get('/api/v1/catalog/credits/mine/').data['credits']
         self.assertEqual({row['rowName']: (row['amount'], row['viaAi']) for row in rows}, {
-            'Sunco Sunco 5L': (100.0, True),
-            'Sunco Sunco 20L': (200.0, False),
+            'Sunco Sunco 5L': (float(AI_ROW), True),
+            'Sunco Sunco 20L': (float(ROW), False),
         })
 
     def test_the_typist_is_told_both_rates_before_they_start(self):
         self.photographed('Sunco 5L')
         self.filed(name='Sunco 5L')
         rate = self.as_typist.get('/api/v1/catalog/credits/mine/').data['rate']
-        self.assertEqual((rate['rowValue'], rate['aiRowValue']), (200.0, 100.0))
-        self.assertEqual((rate['bundleAmount'], rate['aiBundleAmount']), (10000.0, 5000.0))
+        self.assertEqual((rate['rowValue'], rate['aiRowValue']), (float(ROW), float(AI_ROW)))
+        self.assertEqual(
+            (rate['bundleAmount'], rate['aiBundleAmount']),
+            (float(BUNDLE * ROW), float(BUNDLE * AI_ROW)),
+        )

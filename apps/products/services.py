@@ -121,13 +121,13 @@ def log_catalog_edit(row, user, action, before, after):
     )
 
 
-# What the platform pays its typists: 10,000 TZS for every 50 products a lead accepts,
-# so one accepted row typed by hand is worth 200. A row the model read off a photo pays
-# half — 5,000 a bundle, 100 a row — because the platform bought the OpenRouter call that
+# What the platform pays its typists: 10,000 TZS for every 100 products a lead accepts,
+# so one accepted row typed by hand is worth 100. A row the model read off a photo pays
+# half — 5,000 a bundle, 50 a row — because the platform bought the OpenRouter call that
 # produced it. Every number reads from settings so a rate can move without a migration.
 # The amount a credit carries never changes after it is minted: an old statement has to
 # keep adding up the way it did the day it was written.
-CATALOG_PAYOUT_BUNDLE_ROWS = max(1, int(getattr(settings, 'CATALOG_PAYOUT_BUNDLE_ROWS', 50)))
+CATALOG_PAYOUT_BUNDLE_ROWS = max(1, int(getattr(settings, 'CATALOG_PAYOUT_BUNDLE_ROWS', 100)))
 CATALOG_PAYOUT_BUNDLE_TZS = Decimal(str(getattr(settings, 'CATALOG_PAYOUT_BUNDLE_TZS', '10000')))
 CATALOG_AI_PAYOUT_BUNDLE_TZS = Decimal(str(getattr(settings, 'CATALOG_AI_PAYOUT_BUNDLE_TZS', '5000')))
 CATALOG_PAYOUT_CURRENCY = getattr(settings, 'CATALOG_PAYOUT_CURRENCY', 'TZS')

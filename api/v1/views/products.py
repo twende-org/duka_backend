@@ -904,9 +904,9 @@ class CatalogCreditListView(APIView):
     """``GET /api/v1/catalog/credits/?user=&status=&days=`` — what the typing team has earned.
 
     Two answers in one call: a line per person (rows accepted, rows still unpaid, the
-    money they add up to, and how close that leaves them to a bundle of 50), and the
+    money they add up to, and how close that leaves them to the next bundle), and the
     rows behind them. The second half is what makes the first half arguable — someone
-    told they earned 62,000 is entitled to see which 31 products bought it.
+    told they earned 3,100 is entitled to see which 31 products bought it.
 
     Money of the whole team's is not the curators' business, so this board is gated on
     the admin door rather than the catalogue one. A typist's own figures live beside it,
@@ -994,7 +994,7 @@ class CatalogCreditPayView(APIView):
     Paying a person is a human act with a receipt, not a side effect of a page load,
     so the reference goes down with the amount: who marked it settled, when, and what
     to quote when the money is questioned later. Nothing is ever deleted here — a credit
-    only changes state — and 50 accepted rows is the floor unless the owner says plainly
+    only changes state — and a full bundle is the floor unless the owner says plainly
     that this is a final settlement and the leftover rows are being paid up too.
     """
 

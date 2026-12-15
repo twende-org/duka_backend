@@ -264,9 +264,10 @@ class CatalogAiDraft(CoreModel):
 class CatalogCredit(CoreModel):
     """What the platform owes one person for one catalogue row it accepted.
 
-    The rate is 10,000 TZS per 50 approved products, so an accepted row is worth 200
-    and a payout is released once a person has gathered a bundle of 50; whatever is
-    left over waits for the next one instead of being thrown away.
+    The rate is 10,000 TZS per 100 approved products, so a row typed by hand is worth 100
+    and one the camera read is worth half that; a payout is released once a person has
+    gathered a bundle, and whatever is left over waits for the next one instead of being
+    thrown away.
 
     A credit is minted by the server at the moment a lead publishes — never by a
     client posting an amount, and never counted up afterwards. That order is the whole

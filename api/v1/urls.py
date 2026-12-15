@@ -242,7 +242,8 @@ urlpatterns = [
     # own act, so the cap, the audit trail and the author-cannot-approve rule still apply.
     path('catalog/ai-draft/', CatalogAiDraftView.as_view(), name='catalog-ai-draft'),
     path('catalog/edits/', CatalogEditListView.as_view(), name='catalog-edits'),
-    # Who filed what and what it is worth: 10,000 TZS per 50 rows a lead accepted.
+    # Who filed what and what it is worth: a bundle of rows a lead accepted pays 10,000 TZS,
+    # and the rows carry their own value, so the count lives in settings rather than here.
     # Paying is platform money, so the board and the payout door answer to the admin one;
     # a typist may still read their own figure, and only their own, off the curator door.
     path('catalog/credits/', CatalogCreditListView.as_view(), name='catalog-credits'),

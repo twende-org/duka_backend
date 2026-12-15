@@ -153,13 +153,26 @@ WORD_FIELDS = {
         'Smartphones': [
             # The examples are not decoration: a photo reader given only the key answers
             # "8", and two shops then hold "8" and "8 GB" as different facts.
-            _field('storage', 'Hifadhi', 'Storage', True, hint='e.g. 128 GB'),
-            _field('ram', 'Ram', 'RAM', True, hint='e.g. 8 GB'),
+            #
+            # The picker words are the spellings the live rows already carry — "128 GB" on
+            # 45 handsets, "256 GB" on 42 — so tapping a chip lands on the same answer the
+            # shop's next filter looks for. screen, battery and camera stay plain text on
+            # purpose: inches, mAh and MP are not units the till knows, and a declared unit
+            # outside its list is dropped, which would print nothing beside the box anyway.
+            _field('storage', 'Hifadhi', 'Storage', True, type='choice',
+                   options=('32 GB', '64 GB', '128 GB', '256 GB', '512 GB', '1 TB')),
+            _field('ram', 'Ram', 'RAM', True, type='choice',
+                   options=('2 GB', '3 GB', '4 GB', '6 GB', '8 GB', '12 GB', '16 GB')),
             _field('screen', 'Skrini', 'Screen size', hint='e.g. 6.7 inches'),
             _field('battery', 'Betri', 'Battery', hint='e.g. 5000 mAh'),
             _field('camera', 'Kamera', 'Camera', hint='e.g. 50 MP'),
             _field('network', 'Mtandao', 'Network', type='choice',
                    options=('2G', '3G', '4G', '5G')),
+            # Twelve handsets were filed as "Refurbished" with nothing asking for it, and a
+            # used phone is priced off that one word. The options match the fashion shelf so
+            # a shop filtering "Mitumba" gets both verticals.
+            _field('condition', 'Hali', 'Condition', type='choice',
+                   options=('Mpya', 'Refurbished', 'Mitumba'), hint='Mpya / Mitumba'),
         ],
         'Feature Phones': [
             _field('battery', 'Betri', 'Battery', hint='e.g. 2000 mAh'),
@@ -180,26 +193,40 @@ WORD_FIELDS = {
         'Laptops': [
             _field('processor', 'Kichakataji', 'Processor', True,
                    hint='e.g. Intel Core i5 12th gen'),
-            _field('ram', 'Ram', 'RAM', True, hint='e.g. 16 GB'),
-            _field('storage', 'Hifadhi', 'Storage', hint='e.g. 512 GB SSD'),
+            _field('ram', 'Ram', 'RAM', True, type='choice',
+                   options=('4 GB', '8 GB', '12 GB', '16 GB', '32 GB')),
+            # Every laptop in the catalogue says "256 GB SSD" or "512 GB SSD", so the drive
+            # is offered with the technology on the chip instead of left to type after it.
+            _field('storage', 'Hifadhi', 'Storage', type='choice',
+                   options=('128 GB SSD', '256 GB SSD', '512 GB SSD', '1 TB SSD')),
             _field('screen', 'Skrini', 'Screen size', hint='e.g. 15.6 inches'),
             _field('graphics', 'Kadi ya Picha', 'Graphics', hint='e.g. RTX 3050'),
         ],
         'Chargers & Cables': [
-            _field('output', 'Nguvu ya Kutoa', 'Output (watts)'),
-            _field('ports', 'Vyoo', 'Ports'),
-            _field('cable_length', 'Urefu wa Kebo', 'Cable length'),
-            _field('fast_charge', 'Mwako wa Haraka', 'Fast charging'),
+            _field('output', 'Nguvu ya Kutoa', 'Output (watts)', hint='e.g. 65 W'),
+            _field('ports', 'Vyoo', 'Ports', type='number', hint='1, 2, 3…'),
+            # Nine rows answered "USB-C" under a heading the shelf never asked for, which is
+            # how a shop ends up with a block nobody can search for by plug.
+            _field('connector', 'Kiunganisho', 'Connector', type='choice',
+                   options=('USB-C', 'USB-A', 'Micro-USB', 'Lightning')),
+            # The metre is one of the till's own units, so this one question can carry the
+            # word printed: the typist types "1" and the row keeps "1 metre".
+            _field('cable_length', 'Urefu wa Kebo', 'Cable length', type='measure',
+                   unit='metre', hint='e.g. 1 m'),
+            _field('fast_charge', 'Mwako wa Haraka', 'Fast charging', type='yesno'),
         ],
         'Power Banks': [
-            _field('capacity', 'Uwezo (mAh)', 'Capacity (mAh)', True),
-            _field('output_ports', 'Vyoo vya Kutoa', 'Output ports'),
-            _field('fast_charge', 'Mwako wa Haraka', 'Fast charging'),
+            _field('capacity', 'Uwezo (mAh)', 'Capacity (mAh)', True, hint='e.g. 20000 mAh'),
+            _field('output_ports', 'Vyoo vya Kutoa', 'Output ports', type='number'),
+            _field('fast_charge', 'Mwako wa Haraka', 'Fast charging', type='yesno'),
         ],
         'Audio': [
+            # All eleven audio rows filed themselves under "type" — True wireless, Portable
+            # speaker, Wired 3.5 mm — while the shelf only ever asked for connectivity.
+            _field('type', 'Aina', 'Type', hint='e.g. True wireless, Wired 3.5 mm'),
             _field('connectivity', 'Muunganisho', 'Connectivity'),
-            _field('battery_life', 'Muda wa Betri', 'Battery life'),
-            _field('power', 'Nguvu', 'Power'),
+            _field('battery_life', 'Muda wa Betri', 'Battery life', hint='e.g. 24 hrs'),
+            _field('power', 'Nguvu', 'Power', hint='e.g. 10 W'),
         ],
         'Smartwatches': [
             _field('battery_life', 'Muda wa Betri', 'Battery life'),
@@ -391,6 +418,9 @@ FIELD_ALIASES = {
     'unit': ('unit',),
     'storage': ('storage', 'capacity'),
     'capacity': ('capacity', 'volume', 'storage'),
+    # Every laptop row filed its chip under ``cpu`` while the shelf asks ``processor``, so a
+    # photo reader looking for the template key found nothing on a row that plainly says it.
+    'processor': ('processor', 'cpu'),
     'shelf_life': ('shelf_life', 'expiryDate', 'expiry'),
 }
 

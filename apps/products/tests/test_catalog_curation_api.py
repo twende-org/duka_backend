@@ -582,13 +582,55 @@ class ShelfWordFieldsTests(CurationApiTests):
         self.assertFalse(oil['fields'][1]['required'])
 
     def test_the_phones_shelf_asks_the_questions_the_phones_desk_already_types(self):
-        # The same six words ``seed_electronics_catalog`` writes row by row, so a
-        # typist's form and an existing catalogue row speak one vocabulary.
+        # The same words ``seed_electronics_catalog`` writes row by row, plus the one twelve
+        # filed handsets typed with nothing asking for it, so a typist's form and an existing
+        # catalogue row speak one vocabulary.
         phones = self.words(self.as_lead, 'electronics')['Smartphones']
         self.assertEqual([field['key'] for field in phones['fields']],
-                         ['storage', 'ram', 'screen', 'battery', 'camera', 'network'])
+                         ['storage', 'ram', 'screen', 'battery', 'camera', 'network', 'condition'])
         self.assertEqual([field['key'] for field in phones['fields'] if field['required']],
                          ['storage', 'ram'])
+        # The chips are the spellings the live rows already hold. Offering "128GB" beside the
+        # "128 GB" a shop carries is how one handset ends up as two products.
+        storage, ram = phones['fields'][0], phones['fields'][1]
+        self.assertEqual(storage['type'], 'choice')
+        self.assertIn('128 GB', storage['options'])
+        self.assertIn('8 GB', ram['options'])
+        # Screen, battery and camera stay text because inches, mAh and MP are not units the
+        # till knows: a declared unit outside its list is dropped, so the box would print
+        # nothing and the typist would carry the unit in by hand regardless.
+        self.assertEqual([field['key'] for field in phones['fields'] if field['type'] == 'text'],
+                         ['screen', 'battery', 'camera'])
+
+    def test_a_laptop_chip_answers_the_words_the_rows_actually_say(self):
+        laptops = self.words(self.as_lead, 'electronics')['Laptops']
+        by_key = {field['key']: field for field in laptops['fields']}
+        self.assertEqual(by_key['storage']['type'], 'choice')
+        # Every laptop row reads "256 GB SSD" or "512 GB SSD", so the drive technology rides
+        # on the chip instead of being typed after it.
+        self.assertIn('256 GB SSD', by_key['storage']['options'])
+        self.assertEqual(by_key['ram']['type'], 'choice')
+
+    def test_a_cable_measures_in_a_unit_the_till_keeps(self):
+        cables = self.words(self.as_lead, 'electronics')['Chargers & Cables']
+        by_key = {field['key']: field for field in cables['fields']}
+        self.assertEqual((by_key['cable_length']['type'], by_key['cable_length']['unit']),
+                         ('measure', 'metre'))
+        # Nine rows answered "USB-C" to a shelf that never asked for a plug type.
+        self.assertEqual(by_key['connector']['type'], 'choice')
+        self.assertIn('USB-C', by_key['connector']['options'])
+        self.assertEqual(by_key['fast_charge']['type'], 'yesno')
+
+    def test_a_chip_filed_under_another_name_still_answers_the_shelf(self):
+        # Every laptop row wrote its chip under ``cpu`` while the shelf asks ``processor``, so
+        # a photo reader looking for the template key found nothing on a row that says it.
+        from apps.products.catalog_fields import value_for_key
+
+        self.assertEqual(value_for_key({'cpu': 'Intel Core i5'}, 'processor'), 'Intel Core i5')
+        self.assertEqual(value_for_key({'processor': 'Apple M1'}, 'processor'), 'Apple M1')
+        # The alias answers the shelf's question; it does not invent an answer for a row
+        # that carries neither spelling.
+        self.assertEqual(value_for_key({'ram': '8 GB'}, 'processor'), '')
 
     def test_a_word_created_tomorrow_still_asks_its_vertical_s_questions(self):
         added = self.as_lead.post('/api/v1/catalog/categories/',
@@ -1023,7 +1065,9 @@ class AiDraftTests(CurationApiTests):
         self.assertIn('volume (number with its unit, e.g. 5 litre', hint)
         self.assertIn('network [2G|3G|4G|5G]', hint)
         self.assertIn('sim_slots (number only; 1 or 2', hint)
-        self.assertIn('storage (e.g. 128 GB)', hint)
+        # A shelf that has already decided the words gets them, not an example: the reader
+        # returns "128 GB" instead of "128GB" and lands on the chip the typist would tap.
+        self.assertIn('storage [32 GB|64 GB|128 GB|256 GB|512 GB|1 TB]', hint)
         # A plain text detail costs nothing: this block repeats for every shelf in the
         # vertical on every photo, and a paid call is not the place to pad it out.
         self.assertIn('origin, shelf_life', hint)
@@ -1130,7 +1174,7 @@ class AiDraftTests(CurationApiTests):
         self.assertTrue(draft['requiresImei'])
         self.assertEqual({field['key']: field['value'] for field in draft['fields']},
                          {'storage': '128GB', 'ram': '4GB', 'screen': '6.6 inches',
-                          'battery': '', 'camera': '', 'network': ''})
+                          'battery': '', 'camera': '', 'network': '', 'condition': ''})
         self.assertEqual(draft['missing'], [])
 
     def test_a_shelf_of_products_all_arrive_as_drafts(self):

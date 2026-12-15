@@ -1,4 +1,5 @@
 from rest_framework import serializers
+from django.utils import timezone
 # pyrefly: ignore [missing-import]
 from apps.shops.models import Shop, Branch, UserRole, Invitation
 from django.contrib.auth import get_user_model
@@ -77,10 +78,13 @@ class UserRoleSerializer(serializers.ModelSerializer):
     displayName = serializers.SerializerMethodField()
     # Write-only: role assignment posts the member as userId or email.
     user = serializers.CharField(write_only=True, required=False)
-    
+    # Read-only: the platform sets a visit's end date from its own panel, and the
+    # merchant's staff list shows it so they can see the rep leaves on a date.
+    until = serializers.DateField(read_only=True)
+
     class Meta:
         model = UserRole
-        fields = ('id', 'userId', 'shopId', 'role', 'email', 'displayName', 'user')
+        fields = ('id', 'userId', 'shopId', 'role', 'email', 'displayName', 'user', 'until')
         read_only_fields = ('id', 'userId', 'shopId')
 
     def get_userId(self, obj):
@@ -92,6 +96,58 @@ class UserRoleSerializer(serializers.ModelSerializer):
     def get_displayName(self, obj):
         name = obj.user.get_full_name()
         return name if name else obj.user.username
+
+class AgentGrantSerializer(serializers.ModelSerializer):
+    """One platform field-staff grant, as the admin panel that manages them needs it.
+
+    The list deliberately includes grants whose end date has passed — the panel is
+    where the platform sees who it let in and cleans up, so an expired row is still
+    worth showing (flagged ``live: false``) rather than vanishing.
+    """
+    userId = serializers.SerializerMethodField()
+    email = serializers.EmailField(source='user.email', read_only=True)
+    displayName = serializers.SerializerMethodField()
+    grantedByName = serializers.SerializerMethodField()
+    grantedAt = serializers.DateTimeField(source='created_at', read_only=True)
+    live = serializers.SerializerMethodField()
+
+    class Meta:
+        model = UserRole
+        fields = ('id', 'userId', 'displayName', 'email', 'until', 'grantedByName', 'grantedAt', 'live')
+
+    def get_userId(self, obj):
+        return app_id(obj.user)
+
+    def get_displayName(self, obj):
+        name = obj.user.get_full_name()
+        return name if name else obj.user.username
+
+    def get_grantedByName(self, obj):
+        if not obj.granted_by:
+            return ''
+        name = obj.granted_by.get_full_name()
+        return name if name else obj.granted_by.username
+
+    def get_live(self, obj):
+        return obj.until is None or obj.until >= timezone.localdate()
+
+
+class AgentGrantCreateSerializer(serializers.Serializer):
+    """Write shape for a grant: who, and through which day they may work."""
+    userId = serializers.CharField(required=False, allow_blank=True)
+    email = serializers.CharField(required=False, allow_blank=True)
+    until = serializers.DateField(required=False, allow_null=True)
+
+    def validate(self, attrs):
+        if not (attrs.get('userId') or attrs.get('email')):
+            raise serializers.ValidationError({'userId': 'An account id or email is required.'})
+        until = attrs.get('until')
+        if until is not None and until < timezone.localdate():
+            # An expiry in the past is a revocation wearing a grant's clothes; the
+            # panel would then show a rep who can do nothing. Say no instead.
+            raise serializers.ValidationError({'until': 'That day has already passed.'})
+        return attrs
+
 
 class InvitationSerializer(serializers.ModelSerializer):
     # ``shopId`` is the app's spelling; it writes the FK and, being declared,

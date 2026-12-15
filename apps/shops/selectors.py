@@ -1,7 +1,7 @@
 import re
 
 from django.db.models import Q, QuerySet
-from .models import Shop, Branch, UserRole
+from .models import Shop, Branch, UserRole, live_membership
 # pyrefly: ignore [missing-import]
 from apps.core.legacy import is_uuid
 # pyrefly: ignore [missing-import]
@@ -21,10 +21,13 @@ def get_user_shops(*, user: User) -> QuerySet[Shop]:
     """
     Returns a queryset of shops the user has access to.
     Superusers see all shops.
+
+    Only live grants count: a field rep whose visit has ended must not see the
+    shop in the switcher either, or the app will happily walk them back in.
     """
     if user.is_superuser:
         return Shop.objects.all()
-    return Shop.objects.filter(user_roles__user=user).distinct()
+    return Shop.objects.filter(user_roles__in=live_membership(user)).distinct()
 
 def get_shop_branches(*, shop: Shop) -> QuerySet[Branch]:
     """

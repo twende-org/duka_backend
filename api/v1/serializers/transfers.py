@@ -67,7 +67,7 @@ def _buyer_suggestion(request, item):
     transfer = item.transfer
     if user is None or not getattr(user, 'is_authenticated', False):
         return None
-    if not user.is_superuser and not UserRole.objects.filter(
+    if not user.is_superuser and not UserRole.objects.active().filter(
             user=user, shop_id=transfer.to_shop_id).exists():
         return None
     return suggest_product_for_item(transfer.to_shop, item)

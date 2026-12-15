@@ -52,7 +52,11 @@ def accept_invitation(*, user: User, invitation: Invitation):
         raise ValidationError('This invitation is no longer pending.')
 
     role, _ = UserRole.objects.update_or_create(
-        user=user, shop=invitation.shop, defaults={'role': invitation.role}
+        user=user, shop=invitation.shop,
+        # ``granted_by`` records who the membership came from. An expiry already on
+        # the row is deliberately kept: a merchant inviting a rep they are still
+        # time-boxed to must not convert the invitation into open-ended access.
+        defaults={'role': invitation.role, 'granted_by': invitation.invited_by},
     )
     invitation.status = 'accepted'
     invitation.save(update_fields=['status', 'updated_at'])

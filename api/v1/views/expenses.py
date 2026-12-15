@@ -7,7 +7,7 @@ from apps.expenses.models import Expense
 from apps.expenses.services import record_expense, update_expense, delete_expense
 from apps.shops.models import Shop, Branch
 from apps.core.legacy import filter_by_ref
-from apps.shops.permissions import ShopScopedQuerysetMixin, assert_shop_access
+from apps.shops.permissions import ShopScopedQuerysetMixin, assert_merchant_access
 from apps.core.utils import first_param, drf_validation_error
 from api.v1.serializers.expenses import ExpenseSerializer
 
@@ -53,7 +53,9 @@ class ExpenseViewSet(ShopScopedQuerysetMixin, viewsets.ModelViewSet):
     def perform_create(self, serializer):
         data = dict(serializer.validated_data)
         shop = data.pop('shop')
-        assert_shop_access(self.request.user, shop.id)
+        # Money-side write: a platform rep filing this shop's catalogue is not the
+        # shop's own people and must not book its expenses.
+        assert_merchant_access(self.request.user, shop.id)
         try:
             serializer.instance = record_expense(shop=shop, recorded_by=self.request.user, **data)
         except ValidationError as e:
@@ -62,7 +64,7 @@ class ExpenseViewSet(ShopScopedQuerysetMixin, viewsets.ModelViewSet):
     def perform_update(self, serializer):
         data = dict(serializer.validated_data)
         shop = data.pop('shop', serializer.instance.shop)
-        assert_shop_access(self.request.user, shop.id)
+        assert_merchant_access(self.request.user, shop.id)
         try:
             serializer.instance = update_expense(serializer.instance, **data)
         except ValidationError as e:

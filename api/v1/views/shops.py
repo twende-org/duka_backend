@@ -7,15 +7,20 @@ from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from apps.shops import services, selectors
 # pyrefly: ignore [missing-import]
+from apps.core.permissions import IsPlatformAdmin
+# pyrefly: ignore [missing-import]
 from apps.core.utils import first_param, drf_validation_error
 # pyrefly: ignore [missing-import]
 from apps.core.legacy import LegacyLookupMixin, filter_by_ref, is_uuid, resolve_legacy_pk
 # pyrefly: ignore [missing-import]
 from apps.sales.models import DailySalesSummary
 # pyrefly: ignore [missing-import]
-from apps.shops.models import Shop, Branch, UserRole, Invitation
+from apps.shops.models import Shop, Branch, UserRole, Invitation, live_membership
 from apps.shops.permissions import assert_shop_access, MANAGEMENT_ROLES
-from api.v1.serializers.shops import ShopSerializer, BranchSerializer, UserRoleSerializer, InvitationSerializer
+from api.v1.serializers.shops import (
+    ShopSerializer, BranchSerializer, UserRoleSerializer, InvitationSerializer,
+    AgentGrantSerializer, AgentGrantCreateSerializer,
+)
 
 User = get_user_model()
 
@@ -55,6 +60,12 @@ class ShopViewSet(LegacyLookupMixin, viewsets.ModelViewSet):
             .annotate(total=Sum('total_sales'))
             .values('total')[:1]
         )
+        # ``?admin=true`` is the platform panel's own listing, and only a platform
+        # account may ask for it. Without it an ops login sees an empty Shops page —
+        # the panel is where a field visit is arranged, and the account arranging it
+        # deliberately holds no role in the shop being visited.
+        if self.request.user.is_staff and first_param(self.request.query_params, 'admin') in ('true', '1'):
+            return Shop.objects.annotate(sales_total=Subquery(sales_totals))
         return (
             selectors.get_user_shops(user=self.request.user)
             .prefetch_related('products')
@@ -94,6 +105,59 @@ class ShopViewSet(LegacyLookupMixin, viewsets.ModelViewSet):
             "productClicks": 0
         })
 
+    # --- Platform field staff -------------------------------------------------
+    #
+    # A rep who visits an owner and files the shop's catalogue works inside the
+    # owner's own account, which takes a real membership row. It is granted here and
+    # not from the staff page because the staff page is the merchant's tool: an
+    # owner must not be able to mint an "official Duka rep", and a rep's access has
+    # to be cut from the platform side when the visit ends.
+    #
+    # The shop is resolved directly rather than through ``get_object()``: that reads
+    # ``get_user_shops``, which returns only shops the caller belongs to, so a
+    # platform admin who is not a superuser could not reach the very shops they are
+    # here to staff.
+    @action(detail=True, methods=['get', 'post', 'delete'], url_path='agent-grants',
+            permission_classes=[permissions.IsAuthenticated, IsPlatformAdmin])
+    def agent_grants(self, request, pk=None):
+        shop = self._platform_shop(pk)
+        if request.method == 'GET':
+            grants = (UserRole.objects.filter(shop=shop, role='agent')
+                      .select_related('user', 'granted_by').order_by('-created_at'))
+            return Response(AgentGrantSerializer(grants, many=True).data)
+        if request.method == 'DELETE':
+            member = _resolve_user(first_param(request.query_params, 'user_id', 'userId'))
+            grant = UserRole.objects.filter(shop=shop, role='agent', user=member).first() if member else None
+            if grant is None:
+                return Response({'detail': 'No live agent grant matches that account.'},
+                                status=status.HTTP_404_NOT_FOUND)
+            grant.delete()
+            return Response({'removed': 1})
+        payload = AgentGrantCreateSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        member = _resolve_user(payload.validated_data.get('userId')
+                               or payload.validated_data.get('email'))
+        if member is None:
+            raise DRFValidationError({'userId': 'No account matches that id or email. Ask them to sign up first.'})
+        held = UserRole.objects.filter(user=member, shop=shop).first()
+        if held and held.role != 'agent':
+            # Downgrading the owner or a manager by accident would lock a real
+            # member out of their own shop, so refuse and make it explicit.
+            raise DRFValidationError({'userId': f'That account is already {held.role} in this shop.'})
+        grant, _created = UserRole.objects.update_or_create(
+            user=member, shop=shop,
+            defaults={'role': 'agent', 'until': payload.validated_data.get('until'),
+                      'granted_by': request.user},
+        )
+        return Response(AgentGrantSerializer(grant).data, status=status.HTTP_200_OK)
+
+    def _platform_shop(self, pk):
+        shop_pk = resolve_legacy_pk(Shop, pk)
+        shop = Shop.objects.filter(pk=shop_pk).first() if shop_pk else None
+        if shop is None:
+            raise Http404('No shop matches that id.')
+        return shop
+
     # Named update_settings (not `settings`) because an attribute named `settings`
     # shadows DRF's APIView.settings and breaks every request to this ViewSet.
     @action(detail=True, methods=['get', 'patch', 'put'], url_path='settings')
@@ -116,8 +180,9 @@ class BranchViewSet(LegacyLookupMixin, viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        # A simple query can stay here, or we can add to selectors
-        qs = Branch.objects.filter(shop__user_roles__user=self.request.user).distinct()
+        # Reached through the caller's *live* memberships, so a rep whose visit has
+        # ended cannot keep reading the shop's branches.
+        qs = Branch.objects.filter(shop__user_roles__in=live_membership(self.request.user)).distinct()
         shop_id = first_param(self.request.query_params, 'shop_id', 'shopId')
         if shop_id:
             qs = filter_by_ref(qs, 'shop_id', shop_id, Shop)
@@ -141,10 +206,16 @@ class UserRoleViewSet(LegacyLookupMixin, viewsets.ModelViewSet):
     def get_queryset(self):
         # ?mine=true lists the caller's own roles; used to restore the session
         # after a reload without knowing which shops they belong to yet.
+        #
+        # ``active()`` on both branches: the session restore is what decides which
+        # buttons the app paints, so a grant the server has stopped honouring must
+        # disappear from here too, otherwise an expired rep gets a full editing UI
+        # that 403s on every save.
         if self.request.query_params.get('mine') in ('true', '1', 'True'):
-            qs = UserRole.objects.filter(user=self.request.user)
+            qs = UserRole.objects.active().filter(user=self.request.user)
         else:
-            qs = UserRole.objects.filter(shop__user_roles__user=self.request.user).distinct()
+            qs = UserRole.objects.active().filter(
+                shop__user_roles__in=live_membership(self.request.user)).distinct()
         shop_id = first_param(self.request.query_params, 'shop_id', 'shopId')
         if shop_id:
             qs = filter_by_ref(qs, 'shop_id', shop_id, Shop)
@@ -174,9 +245,15 @@ class UserRoleViewSet(LegacyLookupMixin, viewsets.ModelViewSet):
         role_value = request.data.get('role')
         if role_value not in dict(UserRole.ROLE_CHOICES):
             raise DRFValidationError({'role': 'Unknown role.'})
+        if role_value == 'agent' and not (request.user.is_staff or request.user.is_superuser):
+            # ``agent`` is the platform's own label. Whoever holds a shop can add
+            # their staff here, so letting this path mint an "official Duka rep"
+            # would let an owner dress up any account as one.
+            raise DRFValidationError({'role': 'Only the platform can grant agent access.'})
 
         role_obj, _created = UserRole.objects.update_or_create(
-            user=member, shop_id=shop_pk, defaults={'role': role_value}
+            user=member, shop_id=shop_pk,
+            defaults={'role': role_value, 'granted_by': request.user},
         )
         serializer = self.get_serializer(role_obj)
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -191,7 +268,7 @@ class InvitationViewSet(LegacyLookupMixin, viewsets.ModelViewSet):
         if self.request.query_params.get('mine') in ('true', '1', 'True'):
             qs = Invitation.objects.filter(email__iexact=self.request.user.email)
         else:
-            qs = Invitation.objects.filter(shop__user_roles__user=self.request.user).distinct()
+            qs = Invitation.objects.filter(shop__user_roles__in=live_membership(self.request.user)).distinct()
         shop_id = first_param(self.request.query_params, 'shop_id', 'shopId')
         status_value = self.request.query_params.get('status')
         if shop_id:

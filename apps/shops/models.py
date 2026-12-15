@@ -1,5 +1,6 @@
 from django.db import models
 from django.conf import settings
+from django.utils import timezone
 # pyrefly: ignore [missing-import]
 from apps.core.models import CoreModel
 
@@ -116,22 +117,71 @@ class Branch(CoreModel):
     def __str__(self):
         return f"{self.name} - {self.shop.name}"
 
+class UserRoleQuerySet(models.QuerySet):
+    """Where a membership grant's lifetime is interpreted — the only place.
+
+    Shop access is decided in three separate readers (``assert_shop_access``,
+    ``get_user_shop_ids``, ``get_user_shops``), so an expiry rule written into any
+    one of them would leave the other two handing out access the first has
+    withdrawn. Every reader takes its rows from ``active()`` instead.
+    """
+
+    def active(self, *, today=None):
+        """Grants that still stand, ignoring any whose last day has passed.
+
+        ``until`` is inclusive and date-grained, so a rep whose visit ends on the
+        31st works through the whole of the 31st (server day, UTC) rather than
+        being cut off at midnight.
+        """
+        return self.filter(models.Q(until__isnull=True) | models.Q(until__gte=today or timezone.localdate()))
+
+
 class UserRole(CoreModel):
     ROLE_CHOICES = (
         ('owner', 'Owner'),
         ('manager', 'Manager'),
         ('attendant', 'Attendant'),
+        # Platform field staff setting a merchant up inside the merchant's own
+        # shop. A real membership row rather than a side table: every existing
+        # shop-scope check then honours it, and honours its expiry, for free.
+        ('agent', 'Agent'),
     )
+    # The shop's own team. Merchant-facing staff screens may only write these, so
+    # an owner cannot label their cousin as platform staff; 'agent' is granted
+    # exclusively through the admin-only route.
+    MERCHANT_ROLES = ('owner', 'manager', 'attendant')
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='shop_roles')
     shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name='user_roles')
     role = models.CharField(max_length=20, choices=ROLE_CHOICES)
-    
+    # Last calendar day the grant works; null = no expiry. Field staff are let in
+    # for a visit, not permanently, and an open-ended grant into someone else's
+    # till is the thing this whole feature has to be careful about.
+    until = models.DateField(blank=True, null=True)
+    # Who put the grant there. A shop owner can already add their own staff, so a
+    # row claiming to be platform staff has to be traceable to a platform account.
+    granted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='role_grants',
+    )
+    objects = UserRoleQuerySet.as_manager()
+
     class Meta:
         unique_together = ('user', 'shop')
         ordering = ['-created_at']
 
     def __str__(self):
         return f"{self.user.username} - {self.role} at {self.shop.name}"
+
+def live_membership(user):
+    """``user``'s shop grants that still stand.
+
+    Anything that reaches shops *through* the role rows — branches, invitations,
+    the shop list — joins on this rather than on ``user_roles__user=user``, so the
+    expiry decided in ``UserRoleQuerySet.active`` cannot be honoured by one query
+    and forgotten by the next.
+    """
+    return UserRole.objects.active().filter(user=user)
+
 
 class Invitation(CoreModel):
     STATUS_CHOICES = (
@@ -142,7 +192,7 @@ class Invitation(CoreModel):
     )
     email = models.EmailField()
     shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name='invitations')
-    role = models.CharField(max_length=20, choices=UserRole.ROLE_CHOICES)
+    role = models.CharField(max_length=20, choices=[c for c in UserRole.ROLE_CHOICES if c[0] in UserRole.MERCHANT_ROLES])
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     invited_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='sent_invitations')
     

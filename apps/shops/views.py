@@ -15,7 +15,7 @@ class ShopSettingsUpdateView(RetrieveUpdateAPIView):
         # Usually only 'owner' or 'manager' roles should have access
         user = self.request.user
         try:
-            role = UserRole.objects.get(user=user, shop=obj)
+            role = UserRole.objects.active().get(user=user, shop=obj)
             if role.role not in ['owner', 'manager']:
                 raise PermissionDenied("You do not have permission to modify settings for this shop.")
         except UserRole.DoesNotExist:

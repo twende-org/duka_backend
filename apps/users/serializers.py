@@ -63,7 +63,10 @@ def user_auth_payload(user):
                 'shop_id': str(role.shop_id),
                 'role': role.role,
             }
-            for role in user.shop_roles.all()
+            # ``active()`` for the same reason the curator flags above are read live:
+            # this array is what the app paints its buttons from, so a grant that
+            # has run out must not be described to the client as still held.
+            for role in user.shop_roles.active()
         ],
     }
 

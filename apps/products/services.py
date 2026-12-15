@@ -3,7 +3,7 @@ from decimal import Decimal, InvalidOperation
 from django.db import IntegrityError, transaction
 from django.core.exceptions import ValidationError
 from .models import Inventory, InventoryMovement, MasterProduct, Product, Branch, Category, InventorySerialItem
-from .catalog_fields import product_columns_from_specs
+from .catalog_fields import fold_measures, name_anchor, product_columns_from_specs
 
 
 def catalog_identity(brand, name) -> str:
@@ -12,8 +12,13 @@ def catalog_identity(brand, name) -> str:
     The duplicate scan, the curator form and the spreadsheet importer all answer
     the same question — "is this row already in the catalogue?" — so they share one
     rule. Two spellings of it is how a row passes one gate and fails the next.
+
+    Two things beyond case and spacing make a row a duplicate rather than a product: the size
+    written more than one way ("Ndoo 20L", "Ndoo lita 20") and the words written in a different
+    order. Both are folded away here, and only here, so the guard cannot decide one way on the
+    typing form and another way on the importer.
     """
-    return ' '.join(f'{brand or ""} {name or ""}'.lower().split())
+    return ' '.join(sorted(fold_measures(f'{brand or ""} {name or ""}').split()))
 
 
 def catalog_name_clash(name, brand, exclude=None):
@@ -25,11 +30,17 @@ def catalog_name_clash(name, brand, exclude=None):
     folded = catalog_identity(brand, name)
     if not folded:
         return None
-    # The exact-name lookup is only the prefilter (it keeps this off a full scan);
-    # the folded comparison below is what decides, so "Sunco  5L" and "sunco 5l"
-    # land on the same row whatever the database collation does with the spaces.
+    # The scan is narrowed by one shared word rather than by the whole name: an exact-name
+    # lookup would miss "Ndoo 20 Litres" against a stored "Ndoo 20L", which is the drift this
+    # guard exists to catch. The folded comparison below is what decides, so the wider net
+    # costs a scan over a short table on the filing path and never a wrong answer.
     tidy = ' '.join(str(name).split())
-    rows = MasterProduct.objects.filter(name__iexact=tidy).exclude(review_status='rejected')
+    anchor = name_anchor(tidy)
+    rows = (
+        MasterProduct.objects.filter(name__icontains=anchor) if anchor
+        else MasterProduct.objects.filter(name__iexact=tidy)
+    )
+    rows = rows.exclude(review_status='rejected')
     if exclude is not None and getattr(exclude, 'pk', None) is not None:
         rows = rows.exclude(pk=exclude.pk)
     return next((row for row in rows if catalog_identity(row.brand, row.name) == folded), None)
@@ -46,7 +57,7 @@ def catalog_barcode_clash(barcode, exclude=None):
     return rows.first()
 
 
-def catalog_clash_payload(row, reason: str):
+def catalog_clash_payload(row, reason: str, *, typed_name=None):
     """How a collision is reported to the desk: what it hits, and where that row stands.
 
     The photo reader and the typing form answer the same question, so they send the same
@@ -55,12 +66,20 @@ def catalog_clash_payload(row, reason: str):
     """
     if row is None:
         return None
-    return {
+    payload = {
         'reason': reason,
         'rowId': str(row.pk),
         'rowName': str(row).strip(),
         'reviewStatus': row.review_status,
     }
+    if typed_name is not None:
+        # Someone who wrote "Ndoo 20 Litres" has to be told the catalogue's own spelling; someone
+        # who typed it identically is holding a real duplicate and needs that row in front of them.
+        payload['sameSpelling'] = (
+            ' '.join(str(typed_name).split()).lower()
+            == ' '.join(str(row.name).split()).lower()
+        )
+    return payload
 
 
 #: What one catalogue change is recorded as, and what ``restore`` puts back.

@@ -470,7 +470,8 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
         barcode = (request.query_params.get('barcode') or '').strip()
         exclude = self._row_to_exclude(request.query_params.get('exclude'))
         return Response({
-            'name': catalog_clash_payload(catalog_name_clash(name, brand, exclude=exclude), 'name'),
+            'name': catalog_clash_payload(
+                catalog_name_clash(name, brand, exclude=exclude), 'name', typed_name=name),
             'barcode': catalog_clash_payload(catalog_barcode_clash(barcode, exclude=exclude), 'barcode'),
         })
 

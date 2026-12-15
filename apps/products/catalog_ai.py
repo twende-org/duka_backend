@@ -96,7 +96,7 @@ def _clash(answer):
     """Whether filing this draft would be refused, and what it collides with."""
     clash = catalog_name_clash(answer.get('name', ''), answer.get('brand', ''))
     if clash is not None:
-        return catalog_clash_payload(clash, 'name')
+        return catalog_clash_payload(clash, 'name', typed_name=answer.get('name', ''))
     return catalog_clash_payload(catalog_barcode_clash(answer.get('barcode', '')), 'barcode')
 
 

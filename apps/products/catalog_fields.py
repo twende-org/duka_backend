@@ -520,6 +520,77 @@ def normalize_unit(value) -> str:
     return UNIT_SYNONYMS.get(key) or UNIT_SYNONYMS.get(singular) or text
 
 
+_COUNT_PATTERN = r'\d+(?:[.,]\d+)?'
+_MEASURE_AFTER = re.compile(rf'({_COUNT_PATTERN})\s*([a-z]+)')
+_MEASURE_BEFORE = re.compile(rf'\b([a-z]+)\s+({_COUNT_PATTERN})\b')
+
+#: The units a product name carries as its size: "Ndoo 20L", "Maji lita 5", "Simu 128GB".
+#: Storage and length join the catalogue's own unit list because those are the words a name is
+#: spelled with, and each is a differentiator a typist otherwise puts into the name — where
+#: "20L" and "20 lita" quietly become two products, and two products become two shelf rows.
+MEASURE_WORDS = {
+    **{unit: unit for unit in UNIT_CHOICES},
+    **UNIT_SYNONYMS,
+    'gb': 'gb', 'gig': 'gb', 'gigs': 'gb', 'gigabyte': 'gb', 'gigabytes': 'gb',
+    'tb': 'tb', 'terab': 'tb', 'terabyte': 'tb', 'terabytes': 'tb',
+    'mb': 'mb', 'megabyte': 'mb', 'megabytes': 'mb',
+    'inch': 'inch', 'inches': 'inch', 'inki': 'inch', 'inchi': 'inch',
+}
+
+
+def _count(raw: str) -> str:
+    """"2,5" and "20.0" written the one way a name can be compared against."""
+    text = raw.replace(',', '.')
+    return text.rstrip('0').rstrip('.') if '.' in text else text
+
+
+def measure_word(token: str) -> str:
+    """The canonical unit a word names, or an empty string when it is the typist's own.
+
+    Plurals are read the way :func:`normalize_unit` reads them, so "20 litres" and "20 litre"
+    fold alike; a word outside the list is left alone rather than guessed into the nearest unit.
+    """
+    if token in MEASURE_WORDS:
+        return MEASURE_WORDS[token]
+    singular = token[:-1] if token.endswith('s') and not token.endswith('ss') else token
+    return MEASURE_WORDS.get(singular, '')
+
+
+def fold_measures(text) -> str:
+    """Every count-and-unit pair in a name, written the one way.
+
+    Runs on both sides of the duplicate guard, so it never rewrites a stored row — it only
+    decides whether two spellings are the same product. A unit outside :data:`MEASURE_WORDS`
+    is left exactly as typed, the way :func:`normalize_unit` leaves an unknown word alone:
+    guessing a unit is worse than carrying the typist's own.
+    """
+    lowered = ' '.join(str(text or '').lower().split())
+    if not lowered:
+        return ''
+
+    def after(match):
+        word = measure_word(match.group(2))
+        return f'{_count(match.group(1))}{word}' if word else match.group(0)
+
+    def before(match):
+        word = measure_word(match.group(1))
+        return f'{_count(match.group(2))}{word}' if word else match.group(0)
+
+    folded = _MEASURE_AFTER.sub(after, lowered)
+    return ' '.join(_MEASURE_BEFORE.sub(before, folded).split())
+
+
+def name_anchor(text) -> str:
+    """The word a duplicate has to share, for the scan to narrow on before it compares.
+
+    A measure is no anchor — "20L" is exactly the part a typist spells three ways — so the
+    longest plain word is used instead, and the folded identity makes the call.
+    """
+    words = [word for word in re.findall(r'[a-z]{3,}', str(text or '').lower())
+             if not measure_word(word)]
+    return max(words, key=len) if words else ''
+
+
 def normalize_condition(value) -> str:
     """One of the model's own condition choices, or '' when the answer is not one."""
     text = _phrase(value).lower()

@@ -621,6 +621,19 @@ class ShelfWordFieldsTests(CurationApiTests):
         self.assertIn('USB-C', by_key['connector']['options'])
         self.assertEqual(by_key['fast_charge']['type'], 'yesno')
 
+    def test_only_a_shelf_counted_one_unit_at_a_time_offers_a_serial(self):
+        # The serial switch belongs to the shelf, not to the form. A typist filing a bag of
+        # seed who is offered "this product has an IMEI" learns that the box is decoration,
+        # and stops reading the ones that matter.
+        phones = self.words(self.as_lead, 'electronics')
+        seeds = self.words(self.as_lead, 'agriculture')
+        self.assertTrue(phones['Smartphones']['tracksSerials'])
+        self.assertTrue(phones['Laptops']['tracksSerials'])
+        self.assertFalse(seeds['Fertilizers']['tracksSerials'])
+        # A phone case sits in the same vertical as a handset and is not counted one by one,
+        # which is why this is a per-shelf flag rather than a per-vertical switch in the form.
+        self.assertFalse(phones['Phone Cases']['tracksSerials'])
+
     def test_a_chip_filed_under_another_name_still_answers_the_shelf(self):
         # Every laptop row wrote its chip under ``cpu`` while the shelf asks ``processor``, so
         # a photo reader looking for the template key found nothing on a row that says it.

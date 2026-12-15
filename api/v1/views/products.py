@@ -640,6 +640,10 @@ def _catalog_word_payload(word) -> dict:
     configured it and from the vertical's default otherwise — so the form can render
     the boxes without knowing which of the two it came from, and ``ownFields`` is only
     ever used to offer "reset to the vertical's default".
+
+    ``tracksSerials`` rides here for the same reason: which shelves are counted one unit
+    at a time is decided in ``catalog_fields``, and a form carrying its own list of phone
+    words would offer an IMEI switch on a bag of seed the day that list drifted.
     """
     return {
         'id': str(word.pk),
@@ -648,6 +652,7 @@ def _catalog_word_payload(word) -> dict:
         'label': word.label(),
         'fields': fields_of(word),
         'ownFields': bool(word.fields),
+        'tracksSerials': unit_tracked(word.section.key, word.name),
         'rows': MasterProduct.objects.filter(
             section__key=word.section.key, category_name__iexact=word.name, is_active=True,
         ).count(),

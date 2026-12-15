@@ -12,7 +12,7 @@ from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Case, Count, F, Q, When
+from django.db.models import F, Q
 from django.utils import timezone
 
 from apps.products.models import (
@@ -26,12 +26,11 @@ from api.v1.serializers.products import (
     SerialItemSerializer, SerialBulkAddSerializer,
 )
 from apps.products.services import (
-    CATALOG_CREDIT_VALUE, CATALOG_PAYOUT_BUNDLE_ROWS, CATALOG_PAYOUT_BUNDLE_TZS,
-    CATALOG_PAYOUT_CURRENCY, adjust_inventory, bulk_import_products,
+    CATALOG_PAYOUT_BUNDLE_ROWS, adjust_inventory, bulk_import_products,
     bulk_tap_to_add_products, bundle_split,
     catalog_barcode_clash, catalog_clash_payload, catalog_name_clash,
-    catalog_snapshot, grant_catalog_credit, log_catalog_edit, register_serial_items,
-    void_catalog_credits,
+    catalog_snapshot, grant_catalog_credit, log_catalog_edit, payout_board, payout_rate,
+    register_serial_items, typed_work, void_catalog_credits,
 )
 from apps.products.selectors import catalog_facets, search_master_products
 # pyrefly: ignore [missing-import]
@@ -893,8 +892,9 @@ class CatalogCreditListView(APIView):
     rows behind them. The second half is what makes the first half arguable — someone
     told they earned 62,000 is entitled to see which 31 products bought it.
 
-    Money of the platform's own is not the curators' business, so this is gated on the
-    admin door rather than the catalogue one.
+    Money of the whole team's is not the curators' business, so this board is gated on
+    the admin door rather than the catalogue one. A typist's own figures live beside it,
+    readable from the desk.
     """
 
     permission_classes = [IsAuthenticated, IsPlatformAdmin]
@@ -917,83 +917,57 @@ class CatalogCreditListView(APIView):
                 raise DRFValidationError({'status': 'Use open, paid or void.'})
             credits = credits.filter(status=status_filter)
 
-        people = {}
-        rows = []
-        for credit in credits.order_by('created_at')[:2000]:
-            tally = people.setdefault(credit.earner, {
-                'earner': credit.earner,
-                'earnerEmail': credit.earner_email,
-                'open': 0, 'paid': 0, 'void': 0,
-                'openAmount': Decimal('0'), 'paidAmount': Decimal('0'),
-            })
-            tally[credit.status] += 1
-            if credit.status == 'open':
-                tally['openAmount'] += credit.amount
-            elif credit.status == 'paid':
-                tally['paidAmount'] += credit.amount
-            rows.append({
-                'id': str(credit.pk),
-                'earner': credit.earner,
-                'earnerEmail': credit.earner_email,
-                'amount': float(credit.amount),
-                'currency': credit.currency,
-                'status': credit.status,
-                'masterProductId': str(credit.master_product_id),
-                'rowName': str(credit.master_product),
-                'filedAt': credit.filed_at,
-                'decidedAt': credit.decided_at,
-                'decidedByEmail': credit.decided_by_email,
-                'paidAt': credit.paid_at,
-                'paymentReference': credit.payment_reference,
-                'voidReason': credit.void_reason,
-                'createdAt': credit.created_at,
-            })
+        board = payout_board(credits, days=days)
 
-        # What each person has typed, whether it was accepted or not. The gap between
-        # these two numbers is the conversation the payout screen exists to have — a
-        # typist who sees 61 filed and 51 owed needs to see the ten still waiting.
-        filed_work = {}
-        refs = list(people.keys())
-        if refs:
-            typed = MasterProduct.objects.filter(submitted_by__in=refs)
-            if days > 0:
-                typed = typed.filter(submitted_at__gte=timezone.now() - timedelta(days=days))
-            for stat in typed.values('submitted_by').annotate(
-                filed=Count('pk'),
-                accepted=Count(Case(When(review_status='approved', then=1))),
-                waiting=Count(Case(When(review_status='pending', then=1))),
-                turned_down=Count(Case(When(review_status='rejected', then=1))),
-            ):
-                filed_work[stat['submitted_by']] = stat
+        return Response({**board, 'rate': payout_rate()})
 
-        lines = []
-        for tally in people.values():
-            whole, remainder = bundle_split(tally['open'])
-            work = filed_work.get(tally['earner'], {})
-            lines.append({
-                **tally,
-                'openAmount': float(tally['openAmount']),
-                'paidAmount': float(tally['paidAmount']),
+
+class CatalogMyCreditView(APIView):
+    """``GET /api/v1/catalog/credits/mine/`` — one typist's own tally, and nothing else.
+
+    A piecework scheme that the workers cannot read is a promise, not a wage. The
+    platform-wide board above belongs to the owner's door; this one answers only about
+    whoever is asking, so a curator can check their own figures at the desk without
+    being handed the team's. There is no ``user`` parameter to forge — the identity is
+    taken from the token — and there is no way to settle anything from here.
+
+    The arithmetic is the owner's own function, so the number on a typist's screen and
+    the number the owner pays come from the same query, not from two copies of a rule.
+    """
+
+    permission_classes = [IsAuthenticated, IsCatalogCurator]
+
+    def get(self, request):
+        try:
+            days = int(request.query_params.get('days') or 0)
+        except ValueError:
+            raise DRFValidationError({'days': 'Use a whole number of days.'})
+
+        me = str(request.user.pk)
+        board = payout_board(
+            CatalogCredit.objects.filter(earner=me), days=days, row_limit=60,
+        )
+        line = board['people'][0] if board['people'] else {
+            'earner': me,
+            'earnerEmail': getattr(request.user, 'email', '') or '',
+            'open': 0, 'paid': 0, 'void': 0,
+            'openAmount': 0.0, 'paidAmount': 0.0, 'voidAmount': 0.0,
+            'bundlesReady': 0,
+            'waitingRows': 0,
+            'nextBundleIn': CATALOG_PAYOUT_BUNDLE_ROWS,
+        }
+        if not board['people']:
+            # Nobody has been paid yet for this typing, but the typing is still theirs to
+            # see: a typist mid-way to their first bundle needs to know how far to go.
+            work = typed_work([me], days=days).get(me, {})
+            line.update({
                 'filed': work.get('filed', 0),
                 'accepted': work.get('accepted', 0),
                 'waitingReview': work.get('waiting', 0),
                 'turnedDown': work.get('turned_down', 0),
-                'bundlesReady': whole,
-                'waitingRows': remainder,
-                'nextBundleIn': CATALOG_PAYOUT_BUNDLE_ROWS - remainder,
             })
-        lines.sort(key=lambda line: (-line['openAmount'], line['earnerEmail'] or line['earner']))
 
-        return Response({
-            'people': lines,
-            'credits': rows,
-            'rate': {
-                'bundleRows': CATALOG_PAYOUT_BUNDLE_ROWS,
-                'bundleAmount': float(CATALOG_PAYOUT_BUNDLE_TZS),
-                'rowValue': float(CATALOG_CREDIT_VALUE),
-                'currency': CATALOG_PAYOUT_CURRENCY,
-            },
-        })
+        return Response({'me': line, 'credits': board['credits'], 'rate': payout_rate()})
 
 
 class CatalogCreditPayView(APIView):

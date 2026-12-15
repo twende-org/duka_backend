@@ -301,3 +301,109 @@ class WhoMaySeeTheMoneyTests(CreditTests):
             '/api/v1/catalog/credits/', {'user': str(self.typist.pk)})
         self.assertEqual(len(response.data['people']), 1)
         self.assertEqual(response.data['people'][0]['earner'], str(self.typist.pk))
+
+
+class OwnTallyTests(CreditTests):
+    """The typist's own numbers, read from the desk rather than the admin door.
+
+    Piecework the worker cannot count is a promise rather than a wage, so this surface
+    exists — and every test here is about how narrow it is.
+    """
+
+    MINE = '/api/v1/catalog/credits/mine/'
+
+    def test_a_typist_can_read_their_own_tally(self):
+        for index in range(3):
+            self.queued(name=f'Sunco 5L {index}')
+        response = self.as_typist.get(self.MINE)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['me']['open'], 3)
+        self.assertEqual(response.data['me']['openAmount'], 600.0)
+        self.assertEqual(response.data['me']['bundlesReady'], 0)
+        self.assertEqual(response.data['me']['nextBundleIn'], 47)
+        self.assertEqual(response.data['rate']['bundleAmount'], 10000.0)
+
+    def test_the_desk_agrees_with_the_number_the_owner_pays(self):
+        for index in range(52):
+            self.queued(name=f'Sunco 5L {index}')
+        self.client_for(self.admin).post('/api/v1/catalog/credits/pay/', {
+            'earner': str(self.typist.pk), 'rows': 50, 'reference': 'MP-1',
+        }, format='json')
+        mine = self.as_typist.get(self.MINE).data['me']
+        board = self.client_for(self.admin).get(
+            '/api/v1/catalog/credits/', {'user': str(self.typist.pk)},
+        ).data['people'][0]
+        for key in ('open', 'paid', 'void', 'openAmount', 'paidAmount', 'bundlesReady',
+                    'waitingRows', 'nextBundleIn', 'filed', 'accepted'):
+            self.assertEqual(mine[key], board[key], key)
+
+    def test_asking_about_another_person_still_answers_about_yourself(self):
+        # The endpoint has no identity to forge: whatever a client sends as a name, the
+        # figures come from the token holding the door.
+        other = typist('other-typist', self.food)
+        MasterProduct.objects.create(
+            name='Their Accepted Row', brand='Sunco', category_name='Cooking Oil',
+            section=self.food, niche='food', is_active=True, review_status='approved',
+            submitted_by=str(other.pk), submitted_by_email=other.email,
+            submitted_at=timezone.now(), credit_eligible=True,
+        )
+        grant_catalog_credit(MasterProduct.objects.get(name='Their Accepted Row'), self.lead)
+        self.published(name='My Row')
+        response = self.as_typist.get(self.MINE, {'user': str(other.pk)})
+        self.assertEqual(response.data['me']['earner'], str(self.typist.pk))
+        self.assertEqual(response.data['me']['openAmount'], 200.0)
+        self.assertTrue({row['earner'] for row in response.data['credits']} == {str(self.typist.pk)})
+
+    def test_typing_with_no_decision_yet_still_shows_the_work(self):
+        # Mid-way to a first bundle there is nothing owed, and a strip that vanishes would
+        # leave a typist guessing whether the desk counted their work at all.
+        self.filed(name='Awaited One')
+        self.filed(name='Awaited Two')
+        response = self.as_typist.get(self.MINE)
+        me = response.data['me']
+        self.assertEqual(me['filed'], 2)
+        self.assertEqual(me['waitingReview'], 2)
+        self.assertEqual(me['accepted'], 0)
+        self.assertEqual(me['openAmount'], 0.0)
+        self.assertEqual(me['nextBundleIn'], 50)
+        self.assertEqual(response.data['credits'], [])
+
+    def test_a_turned_down_row_appears_as_cancelled_not_missing(self):
+        row = self.published()
+        self.as_lead.post(f'/api/v1/catalog/master-products/{row.pk}/reject/')
+        me = self.as_typist.get(self.MINE).data['me']
+        self.assertEqual(me['void'], 1)
+        self.assertEqual(me['voidAmount'], 200.0)
+        self.assertEqual(me['open'], 0)
+
+    def test_money_already_paid_is_counted_apart_from_money_still_owed(self):
+        self.queued(name='One Accepted Row')
+        self.client_for(self.admin).post('/api/v1/catalog/credits/pay/', {
+            'earner': str(self.typist.pk), 'reference': 'MP-PAID', 'final': True,
+        }, format='json')
+        me = self.as_typist.get(self.MINE).data['me']
+        self.assertEqual(me['paid'], 1)
+        self.assertEqual(me['paidAmount'], 200.0)
+        self.assertEqual(me['openAmount'], 0.0)
+
+    def test_the_desk_cannot_settle_anything(self):
+        # Read-only by construction: the verb that pays lives behind the admin door.
+        self.assertEqual(self.as_typist.post(self.MINE, {}).status_code, 405)
+
+    def test_a_shop_owner_cannot_read_anyone_elses_tally(self):
+        stranger = account('plain-shopkeeper')
+        self.assertEqual(self.client_for(stranger).get(self.MINE).status_code, 403)
+
+    def test_anonymous_nobody_has_no_tally(self):
+        # An anonymous request has no identity to report about, so it is turned away
+        # rather than answered with a stranger's numbers.
+        self.assertIn(APIClient().get(self.MINE).status_code, (401, 403))
+
+    def test_a_lead_sees_their_own_typing_rather_than_their_own_approvals(self):
+        # A lead is paid for what the other lead accepts, never for what they filed
+        # themselves — the desk shows exactly that, not a number they could talk up.
+        self.as_lead.post('/api/v1/catalog/master-products/', self.payload('Lead Typed Oil'), format='json')
+        response = self.as_lead.get(self.MINE)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['me']['earner'], str(self.lead.pk))
+        self.assertEqual(response.data['me']['openAmount'], 0.0)

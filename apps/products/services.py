@@ -1,3 +1,4 @@
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
@@ -189,6 +190,124 @@ def grant_catalog_credit(row, lead):
         ])
         return credit
     return None
+
+
+def payout_rate():
+    """The rate as it stands today, for whoever is being told about their money.
+
+    Returned with every board so a statement is never read against a rate the reader
+    has to guess at. It describes today's rule only — the rows themselves carry the
+    amount they were minted at.
+    """
+    return {
+        'bundleRows': CATALOG_PAYOUT_BUNDLE_ROWS,
+        'bundleAmount': float(CATALOG_PAYOUT_BUNDLE_TZS),
+        'rowValue': float(CATALOG_CREDIT_VALUE),
+        'currency': CATALOG_PAYOUT_CURRENCY,
+    }
+
+
+def typed_work(earners, days=0):
+    """How much each person has typed at the desk, whatever became of it.
+
+    Rows that arrived by spreadsheet are left out: they earned nobody anything and
+    counting them would show a typist a pile of "work" that can never turn into money.
+    """
+    from django.db.models import Case, Count, When
+
+    out = {}
+    refs = [str(ref) for ref in earners if ref]
+    if not refs:
+        return out
+    typed = MasterProduct.objects.filter(submitted_by__in=refs, credit_eligible=True)
+    if days > 0:
+        typed = typed.filter(submitted_at__gte=timezone.now() - timedelta(days=days))
+    for stat in typed.values('submitted_by').annotate(
+        filed=Count('pk'),
+        accepted=Count(Case(When(review_status='approved', then=1))),
+        waiting=Count(Case(When(review_status='pending', then=1))),
+        turned_down=Count(Case(When(review_status='rejected', then=1))),
+    ):
+        out[stat['submitted_by']] = stat
+    return out
+
+
+def payout_board(credits, days=0, row_limit=2000):
+    """Turn a credit queryset into the payout board: one line per person, plus the rows.
+
+    One function fills both boards the platform shows — the owner's, over the whole
+    team, and a typist's, over their own rows alone — because the number a typist sees
+    on their desk has to be the number the owner pays, to the row. Callers filter the
+    queryset; nothing here decides who is allowed to ask.
+
+    The totals are summed by the database over every row a person has, so the money
+    cannot be quietly cut short by a page size. Only the statement underneath is
+    limited, and to the newest rows, which are the ones anyone reads first.
+
+    The filed counts come from the catalogue rows themselves rather than the credits,
+    so the gap between "what I typed" and "what I am owed" is visible instead of
+    implied: a typist shown 61 filed and 51 owed can see the ten still sitting with a lead.
+    """
+    from django.db.models import Count, Max, Q, Sum
+
+    people = {}
+    for stat in credits.values('earner').annotate(
+        email=Max('earner_email'),
+        open_count=Count('pk', filter=Q(status='open')),
+        paid_count=Count('pk', filter=Q(status='paid')),
+        void_count=Count('pk', filter=Q(status='void')),
+        open_sum=Sum('amount', filter=Q(status='open')),
+        paid_sum=Sum('amount', filter=Q(status='paid')),
+        void_sum=Sum('amount', filter=Q(status='void')),
+    ):
+        people[str(stat['earner'])] = {
+            'earner': stat['earner'],
+            'earnerEmail': stat['email'] or '',
+            'open': stat['open_count'],
+            'paid': stat['paid_count'],
+            'void': stat['void_count'],
+            'openAmount': float(stat['open_sum'] or 0),
+            'paidAmount': float(stat['paid_sum'] or 0),
+            'voidAmount': float(stat['void_sum'] or 0),
+        }
+
+    filed_work = typed_work(list(people.keys()), days=days)
+
+    lines = []
+    for ref, tally in people.items():
+        whole, remainder = bundle_split(tally['open'])
+        work = filed_work.get(ref, {})
+        lines.append({
+            **tally,
+            'filed': work.get('filed', 0),
+            'accepted': work.get('accepted', 0),
+            'waitingReview': work.get('waiting', 0),
+            'turnedDown': work.get('turned_down', 0),
+            'bundlesReady': whole,
+            'waitingRows': remainder,
+            'nextBundleIn': CATALOG_PAYOUT_BUNDLE_ROWS - remainder,
+        })
+    lines.sort(key=lambda line: (-line['openAmount'], line['earnerEmail'] or line['earner']))
+
+    rows = [{
+        'id': str(credit.pk),
+        'earner': credit.earner,
+        'earnerEmail': credit.earner_email,
+        'amount': float(credit.amount),
+        'currency': credit.currency,
+        'status': credit.status,
+        'masterProductId': str(credit.master_product_id),
+        'rowName': str(credit.master_product),
+        'filedAt': credit.filed_at,
+        'decidedAt': credit.decided_at,
+        'decidedByEmail': credit.decided_by_email,
+        'paidAt': credit.paid_at,
+        'paymentReference': credit.payment_reference,
+        'voidReason': credit.void_reason,
+        'createdAt': credit.created_at,
+    } for credit in credits.select_related('master_product').order_by('-created_at')[:row_limit]]
+
+    return {'people': lines, 'credits': rows}
 
 
 def void_catalog_credits(row, user, reason):

@@ -157,6 +157,14 @@ class MasterProduct(CoreModel):
     default_warranty = models.CharField(max_length=100, blank=True)
     requires_imei = models.BooleanField(default=False)
     attributes = models.JSONField(default=dict, blank=True, null=True)
+    # The sizes and colours this one product comes in, filed here instead of as one row
+    # each. An entry is ``{"value": "30L", "barcode": ""}``. The code belongs to the size
+    # rather than the family because the same bucket in two sizes carries two codes and a
+    # till has to find the row it scanned.
+    # Empty on every row filed before variants existed, which is what keeps those rows
+    # tapping in, counting and filtering exactly as they do today.
+    size_options = models.JSONField(default=list, blank=True, null=True)
+    colour_options = models.JSONField(default=list, blank=True, null=True)
     is_verified = models.BooleanField(default=True)
     is_active = models.BooleanField(default=True)
 

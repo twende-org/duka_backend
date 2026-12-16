@@ -23,8 +23,10 @@ becomes a real ``Category`` row inside every shop that taps the item in.
     python manage.py import_catalog grocery.csv --as typist@twende.co.ke \
         --publish-by lead@twende.co.ke --apply
 
-Columns: name, brand, category, section, barcode, image_url, warranty, requires_imei.
-Only ``name`` and ``category`` are required; ``section`` may come from ``--section``.
+Columns: name, brand, category, section, barcode, image_url, warranty, requires_imei, sizes,
+colours. Only ``name`` and ``category`` are required; ``section`` may come from ``--section``.
+``sizes`` and ``colours`` hold the one product's options — "20L · 30L · 50L" on the row for the
+bucket, rather than three rows that split the same product in every shop's picker.
 """
 import csv
 import re
@@ -38,14 +40,16 @@ from apps.core.catalog_policy import (
 )
 from apps.products.models import CatalogCategory, CatalogSection, MasterProduct
 from apps.products.services import (
-    catalog_barcode_clash, catalog_name_clash, catalog_snapshot, log_catalog_edit,
+    catalog_barcode_clash, catalog_name_clash, catalog_snapshot, catalog_variant_clash,
+    log_catalog_edit,
 )
 # pyrefly: ignore [missing-import]
-from apps.products.catalog_fields import variant_hint
+from apps.products.catalog_fields import clean_variant_options, variant_advice
 from apps.users.models import User
 
 TRUTHY = {'1', 'true', 'yes', 'y', 'ndiyo', 'imei'}
-COLUMNS = ('name', 'brand', 'category', 'section', 'barcode', 'image_url', 'warranty', 'requires_imei')
+COLUMNS = ('name', 'brand', 'category', 'section', 'barcode', 'image_url', 'warranty',
+           'requires_imei', 'sizes', 'colours')
 MAX_REASONS = 25
 
 
@@ -237,8 +241,17 @@ class Command(BaseCommand):
         clash = catalog_name_clash(name, brand)
         if clash is not None:
             reason = f'already in the catalogue as {clash.review_status} ("{str(clash).strip()}")'
-            hint = variant_hint(clash)
+            # A sheet that lists "20L, 30L" in its own column next to a row that is stocked in
+            # 50L is one product filed twice by two people — the sizes belong on the row.
+            offered = [option['value'] for column in ('sizes', 'colours')
+                       for option in clean_variant_options(cells.get(column))]
+            hint = variant_advice(clash, offered)
             return f'{reason} — {hint}' if hint else reason
+        # "Ndoo 50L" beside a row "Ndoo" stocked in 20L and 30L: the two names do not match, so
+        # the guard above is blind to it, and the family splits in every shop's picker.
+        variant = catalog_variant_clash(name, brand)
+        if variant:
+            return variant
         if cells['barcode'] and not ean_check_digit_ok(cells['barcode']):
             return f'barcode "{cells["barcode"]}" has a wrong check digit — a till would mis-scan it'
         code_clash = catalog_barcode_clash(cells['barcode'])
@@ -262,6 +275,8 @@ class Command(BaseCommand):
                 section=word.section, niche=word.section.key, barcode=cells['barcode'],
                 image_url=cells['image_url'], default_warranty=cells['warranty'],
                 requires_imei=cells['requires_imei'].strip().lower() in TRUTHY,
+                size_options=clean_variant_options(cells['sizes']),
+                colour_options=clean_variant_options(cells['colours']),
                 is_active=False, review_status='pending',
                 submitted_by=str(owner.pk), submitted_by_email=owner.email or owner.username,
                 submitted_at=timezone.now(),

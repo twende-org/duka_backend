@@ -170,18 +170,63 @@ class FilingRowsTests(CurationApiTests):
         self.assertIn('name', response.data)
         self.assertEqual(MasterProduct.objects.filter(review_status='pending').count(), 1)
 
-    def test_a_size_shelf_names_the_rule_instead_of_only_the_clash(self):
-        # On a shelf stocked by size, the second size really is another product, so
-        # "edit that row instead" — correct for a true duplicate — is a dead end. The
-        # refusal has to say what makes the rows differ.
-        catalog('Bata ya Kamba', brand='Kamba', niche='fashion', category='Shoes',
-                attributes={'size': 'UK8'})
-        response = self.create(self.as_typist, name='Bata ya Kamba', brand='Kamba')
+    def test_a_second_size_is_sent_to_the_row_that_lists_its_sizes(self):
+        # The rule this replaces told typists to put the size into the name, which let one
+        # person's typing create a shelf: "Ndoo 20L" and "Ndoo 30L" are two master rows, every
+        # merchant sees one bucket split down the picker, and a lead approving one size
+        # approves a product the shop does not sell.
+        catalog('Ndoo', brand='Dawid', niche='food', category='Cooking Oil',
+                size_options=[{'value': '20L', 'barcode': ''}, {'value': '30L', 'barcode': ''}])
+        response = self.create(self.as_typist, name='Ndoo 50L', brand='Dawid')
         self.assertEqual(response.status_code, 400, response.data)
         message = str(response.data['name'])
-        self.assertIn('already in the catalogue', message)
-        self.assertIn('stocked by size', message)
-        self.assertIn('UK8', message)
+        self.assertIn('It comes in 20L, 30L', message)
+        self.assertIn('"50L"', message)
+        self.assertIn('Saizi / Rangi', message)
+        self.assertFalse(MasterProduct.objects.filter(name='Ndoo 50L').exists())
+
+    def test_a_size_the_row_already_offers_is_the_same_product_twice(self):
+        catalog('Ndoo', brand='Dawid', niche='food', category='Cooking Oil',
+                size_options=[{'value': '20 litres', 'barcode': ''}])
+        response = self.create(self.as_typist, name='Ndoo 20L', brand='Dawid')
+        self.assertEqual(response.status_code, 400, response.data)
+        # "20 litres" and "20L" are one size, so there is nothing to add to the list: the row
+        # itself is the answer, and a sentence about lists would send them editing for nothing.
+        message = str(response.data['name'])
+        self.assertIn('same product twice', message)
+        self.assertNotIn('Saizi / Rangi list', message)
+
+    def test_a_size_answered_in_the_details_goes_on_the_same_list(self):
+        catalog('Ndoo', brand='Dawid', niche='food', category='Cooking Oil',
+                size_options=[{'value': '20L', 'barcode': ''}])
+        response = self.create(self.as_typist, name='Ndoo', brand='Dawid',
+                               attributes={'size': '50L'})
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('"50L"', str(response.data['name']))
+        self.assertIn('It comes in 20L', str(response.data['name']))
+
+    def test_a_second_word_that_is_not_a_size_files_as_its_own_product(self):
+        catalog('Kadi', brand='Kadi', niche='electronics', category='Smartphones',
+                size_options=[{'value': '128GB', 'barcode': ''}])
+        response = self.create(self.client_for(self.gadget_typist), name='Kadi mtandao',
+                               brand='Kadi', category=str(self.phone_word.pk))
+        self.assertEqual(response.status_code, 201, response.data)
+
+    def test_a_model_number_beside_a_row_offering_colours_is_not_read_as_a_size(self):
+        # "Tecno Spark 20" beside "Tecno Spark" is another phone, not another size. A bare
+        # number carries no unit, so the guard has no evidence it is a variant and stays out.
+        catalog('Spark', brand='Tecno', niche='electronics', category='Smartphones',
+                colour_options=[{'value': 'bluu', 'barcode': ''}])
+        response = self.create(self.client_for(self.gadget_typist), name='Spark 20',
+                               brand='Tecno', category=str(self.phone_word.pk))
+        self.assertEqual(response.status_code, 201, response.data)
+
+    def test_a_row_with_no_size_list_files_the_way_it_always_did(self):
+        # The safety rule: nothing about a merchant's or a typist's world changes until a lead
+        # publishes an option list, so a filing next to a plain row is not refused.
+        catalog('Ndoo', brand='Dawid', niche='food', category='Cooking Oil')
+        response = self.create(self.as_typist, name='Ndoo 50L', brand='Dawid')
+        self.assertEqual(response.status_code, 201, response.data)
 
     def test_a_clash_on_a_shelf_that_never_asked_for_a_size_gives_no_size_advice(self):
         self.create(self.as_typist, attributes={'pack_size': '6 kwa kartoni'})
@@ -189,18 +234,19 @@ class FilingRowsTests(CurationApiTests):
         self.assertEqual(response.status_code, 400, response.data)
         # "pack_size" is a carton count, not a size: an oil bottle told in the same
         # breath as a shoe would teach the typist a rule this shelf does not use.
-        self.assertNotIn('stocked by', str(response.data['name']))
+        self.assertNotIn('Saizi', str(response.data['name']))
 
     def test_a_row_already_named_after_its_size_is_not_told_to_rename_it(self):
         catalog('Bata ya Kamba UK8', brand='Kamba', niche='fashion', category='Shoes',
                 attributes={'size': 'UK8'})
         response = self.create(self.as_typist, name='Bata ya Kamba UK8', brand='Kamba')
         self.assertEqual(response.status_code, 400, response.data)
-        # Same name, same size: this one genuinely is the duplicate, so the plain
-        # "edit that row" answer stands and a rename suggestion would send them off
-        # to file the same shoe a third time.
-        self.assertIn('already in the catalogue', str(response.data['name']))
-        self.assertNotIn('stocked by', str(response.data['name']))
+        # Same name, same size: this one genuinely is the duplicate. The advice that used to
+        # fire here told the typist to put the size into the name, which is the habit that
+        # split the family, so the plain answer stands and nothing about lists is said.
+        message = str(response.data['name'])
+        self.assertIn('already in the catalogue', message)
+        self.assertNotIn('Saizi', message)
 
     def test_a_reused_barcode_is_refused(self):
         self.create(self.as_typist, barcode='6001234567890')
@@ -545,11 +591,28 @@ class AdminFormSharesTheRulesTests(CurationApiTests):
         self.assertIn('name', form.errors)
 
     def test_the_admin_shows_the_same_size_rule_the_api_does(self):
-        catalog('Bata ya Kamba', brand='Kamba', niche='fashion', category='Shoes',
-                attributes={'size': 'UK8'})
-        form = self.form(name='Bata ya Kamba', brand='Kamba')
+        catalog('Ndoo', brand='Dawid', niche='food', category='Cooking Oil',
+                size_options=[{'value': '20L', 'barcode': ''}])
+        form = self.form(name='Ndoo 50L', brand='Dawid')
         self.assertFalse(form.is_valid())
-        self.assertIn('stocked by size', str(form.errors['name']))
+        # Joined rather than printed: ``str(form.errors['name'])`` renders an ``<ul>`` and
+        # escapes the quotes the message puts around the size the typist actually typed.
+        message = ' '.join(form.errors['name'])
+        self.assertIn('It comes in 20L', message)
+        self.assertIn('"50L"', message)
+
+    def test_the_admin_types_sizes_into_the_row_not_into_a_second_name(self):
+        # The comma run a person writes is the same answer as the chips on the desk, and both
+        # land as entries a till can read — a raw "30L" in a JSON column matches nothing.
+        form = self.form(name='Ndoo', brand='Dawid', size_options='20L, 20 litres, 42/43',
+                         colour_options='nyekundu, buluu')
+        self.assertTrue(form.is_valid(), form.errors)
+        row = form.save()
+        # "20L" and "20 litres" are one size and are stored once; "42/43" is one shoe that
+        # fits two fittings, so the slash stays inside the value rather than splitting it.
+        self.assertEqual([option['value'] for option in row.size_options], ['20L', '42/43'])
+        self.assertEqual([option['value'] for option in row.colour_options],
+                         ['nyekundu', 'buluu'])
 
     def test_the_admin_refuses_a_code_already_filed(self):
         self.create(self.as_typist, barcode='6001234567890')

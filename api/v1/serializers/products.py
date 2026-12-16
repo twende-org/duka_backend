@@ -7,8 +7,10 @@ from apps.shops.models import Shop, Branch
 # pyrefly: ignore [missing-import]
 from apps.core.catalog_policy import can_write_section
 # pyrefly: ignore [missing-import]
-from apps.products.services import catalog_barcode_clash, catalog_name_clash
-from apps.products.catalog_fields import coerce_answers, fields_of, variant_hint
+from apps.products.services import catalog_barcode_clash, catalog_name_clash, catalog_variant_clash
+from apps.products.catalog_fields import (
+    clean_variant_options, coerce_answers, fields_of, variant_advice, variant_answers,
+)
 from apps.core.legacy import LegacyPrimaryKeyRelatedField, app_id
 from django.contrib.auth import get_user_model
 from django.utils.text import slugify
@@ -327,6 +329,13 @@ class MasterProductSerializer(serializers.ModelSerializer):
     alreadyAdded = serializers.BooleanField(source='already_added', read_only=True)
     createdAt = serializers.DateTimeField(source='created_at', read_only=True)
     updatedAt = serializers.DateTimeField(source='updated_at', read_only=True)
+    # Read through the same cleaner the duplicate guards use, so a row that predates
+    # variants — or carries a bare NULL in the column — still arrives as a list the
+    # picker can map over instead of something each caller has to defend against.
+    size_options = serializers.SerializerMethodField()
+    colour_options = serializers.SerializerMethodField()
+    sizeOptions = serializers.SerializerMethodField()
+    colourOptions = serializers.SerializerMethodField()
 
     class Meta:
         model = MasterProduct
@@ -337,6 +346,15 @@ class MasterProductSerializer(serializers.ModelSerializer):
             'niche', 'section', 'barcode', 'image_url', 'default_warranty', 'requires_imei',
             'attributes', 'is_verified', 'is_active',
         )
+
+    def get_size_options(self, row):
+        return clean_variant_options(row.size_options)
+
+    def get_colour_options(self, row):
+        return clean_variant_options(row.colour_options)
+
+    get_sizeOptions = get_size_options
+    get_colourOptions = get_colour_options
 
 
 #: How many details one catalogue row may carry. A word asks for a handful; the rest is
@@ -371,6 +389,12 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
     imageUrl = serializers.CharField(source='image_url', required=False, allow_blank=True, allow_null=True)
     defaultWarranty = serializers.CharField(source='default_warranty', required=False, allow_blank=True)
     requiresImei = serializers.BooleanField(source='requires_imei', required=False)
+    # The sizes and colours this product comes in, so one row stands for the family instead
+    # of one row per size. Anything readable arrives as a list: a client sends ``["20L",
+    # "30L"]`` or ``[{"value": "30L", "barcode": "618…"}]``, and the spreadsheet cell that
+    # says "20L · 30L · 50L" is the same answer as the three chips.
+    sizeOptions = serializers.JSONField(source='size_options', required=False, allow_null=True)
+    colourOptions = serializers.JSONField(source='colour_options', required=False, allow_null=True)
     isVerified = serializers.BooleanField(source='is_verified', read_only=True)
     isActive = serializers.BooleanField(source='is_active', read_only=True)
     reviewStatus = serializers.CharField(source='review_status', read_only=True)
@@ -389,7 +413,8 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
         fields = (
             'id', 'name', 'brand', 'category', 'categoryId', 'categoryName', 'categorySw', 'section',
             'sectionKey', 'niche', 'barcode', 'imageUrl', 'defaultWarranty', 'requiresImei',
-            'attributes', 'isVerified', 'isActive', 'reviewStatus', 'submittedByEmail', 'submittedBy',
+            'attributes', 'sizeOptions', 'colourOptions', 'isVerified', 'isActive', 'reviewStatus',
+            'submittedByEmail', 'submittedBy',
             'submittedAt', 'publishedByEmail', 'publishedAt', 'createdAt', 'updatedAt',
         )
         read_only_fields = ('id', 'section', 'niche', 'is_verified', 'is_active', 'review_status')
@@ -459,6 +484,12 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
             if len(out) >= MAX_ATTR_KEYS:
                 break
         return out
+
+    def validate_sizeOptions(self, value):
+        return clean_variant_options(value)
+
+    def validate_colourOptions(self, value):
+        return clean_variant_options(value)
 
     def validate_name(self, value):
         name = ' '.join(str(value or '').split())
@@ -548,10 +579,23 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
         if clash is not None:
             detail = (f'"{str(clash).strip()}" is already in the catalogue as '
                       f'{clash.review_status}. Edit that row instead of adding a second one.')
-            hint = variant_hint(clash)
+            # The size or colour this filing states that the existing row does not, which is
+            # the only honest reading of a clash like "Ndoo 30L" against "Ndoo 20L": they are
+            # one product, and the second row is the shelf splitting in every merchant's picker.
+            answers = attrs.get('attributes') if isinstance(attrs.get('attributes'), dict) else {}
+            values = variant_answers(answers)
+            for column in ('size_options', 'colour_options'):
+                values += [option['value'] for option in clean_variant_options(attrs.get(column))]
+            hint = variant_advice(clash, values)
             if hint:
                 detail = f'{detail} {hint}'
             raise serializers.ValidationError({'name': detail})
+
+        # The size written into the name is the other way one product becomes two rows, and the
+        # exact-identity guard above cannot see it: "Ndoo 50L" is not the same string as "Ndoo".
+        variant = catalog_variant_clash(name, brand, exclude=instance)
+        if variant:
+            raise serializers.ValidationError({'name': variant})
 
         code = attrs.get('barcode', getattr(instance, 'barcode', ''))
         other = catalog_barcode_clash(code, exclude=instance)

@@ -28,7 +28,7 @@ from api.v1.serializers.products import (
 from apps.products.services import (
     CATALOG_PAYOUT_BUNDLE_ROWS, adjust_inventory, bulk_import_products,
     bulk_tap_to_add_products, bundle_split,
-    catalog_barcode_clash, catalog_clash_payload, catalog_name_clash,
+    catalog_barcode_clash, catalog_clash_payload, catalog_name_clash, catalog_variant_payload,
     came_from_ai, catalog_snapshot, grant_catalog_credit, log_catalog_edit, payout_board,
     payout_rate, record_ai_drafts, register_serial_items, typed_work, void_catalog_credits,
 )
@@ -489,8 +489,11 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
         barcode = (request.query_params.get('barcode') or '').strip()
         exclude = self._row_to_exclude(request.query_params.get('exclude'))
         return Response({
-            'name': catalog_clash_payload(
-                catalog_name_clash(name, brand, exclude=exclude), 'name', typed_name=name),
+            'name': (catalog_clash_payload(
+                catalog_name_clash(name, brand, exclude=exclude), 'name', typed_name=name)
+                # A size written into the name is not the same *string* as the row it belongs to,
+                # so the desk needs the second answer beside the first: same product, other size.
+                or catalog_variant_payload(name, brand, exclude=exclude)),
             'barcode': catalog_clash_payload(catalog_barcode_clash(barcode, exclude=exclude), 'barcode'),
         })
 

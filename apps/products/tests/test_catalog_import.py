@@ -101,18 +101,21 @@ class DryRunTests(SheetCommandTests):
         self.assertIn('already in the catalogue', report)
         self.assertEqual(len(self.rows()), 1)
 
-    def test_a_size_shelf_tells_the_sheet_how_to_name_the_next_row(self):
+    def test_a_row_that_lists_sizes_refuses_a_sheet_row_wearing_another_one(self):
         curator('shoe-typist', 'fashion')
         catalog('Bata ya Kamba', brand='Kamba', niche='fashion', category='Shoes',
-                section=CatalogSection.objects.get(key='fashion'), attributes={'size': 'UK8'})
+                section=CatalogSection.objects.get(key='fashion'),
+                size_options=[{'value': 'UK42', 'barcode': ''}, {'value': 'UK43', 'barcode': ''}])
         report, _ = self.run_command(
-            self.sheet('Bata ya Kamba,Kamba,Shoes,fashion,,'),
+            self.sheet('Bata ya Kamba UK44,Kamba,Shoes,fashion,,'),
             as_user='shoe-typist@example.com')
         # Two hundred rows pasted from a price list: a refusal that only says
-        # "already filed" sends the typist back tomorrow with the same sheet.
-        self.assertIn('already in the catalogue', report)
-        self.assertIn('stocked by size', report)
-        self.assertIn('UK8', report)
+        # "already filed" sends the typist back tomorrow with the same sheet, so the
+        # row's own size list has to come back in the answer.
+        self.assertIn('It comes in UK42, UK43', report)
+        self.assertIn('"UK44"', report)
+        self.assertIn('Saizi / Rangi', report)
+        self.assertEqual(MasterProduct.objects.count(), 1)
 
     def test_the_same_product_twice_in_one_sheet_is_caught(self):
         report, _ = self.run_command(self.sheet(

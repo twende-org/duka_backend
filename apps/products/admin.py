@@ -6,9 +6,11 @@ from apps.products.models import (
     Inventory, InventoryMovement, Product, StockTransfer, MasterProduct, InventorySerialItem,
 )
 # pyrefly: ignore [missing-import]
-from apps.products.services import catalog_barcode_clash, catalog_name_clash
+from apps.products.services import catalog_barcode_clash, catalog_name_clash, catalog_variant_clash
 # pyrefly: ignore [missing-import]
-from apps.products.catalog_fields import coerce_answers, fields_of, variant_hint
+from apps.products.catalog_fields import (
+    clean_variant_options, coerce_answers, fields_of, variant_advice, variant_answers, variant_lists,
+)
 
 
 @admin.register(CatalogSection)
@@ -67,6 +69,18 @@ class MasterProductAdminForm(forms.ModelForm):
         label='Category (chagua kutoka orodha)', choices=(),
         help_text='Pick from the list. A new word needs its own entry under Catalogue categories first.',
     )
+    # Typed as a comma run because that is how a person says it — "20L, 30L, 50L" — and the
+    # raw JSON textarea a ``fields = '__all__'`` form builds for these two columns is how a
+    # row ends up holding ``"30L"`` where the picker expects ``{"value": "30L"}``. Declaring
+    # them under their own names replaces that textarea and keeps them writable.
+    size_options = forms.CharField(
+        label='Sizes this comes in (saizi)', required=False,
+        help_text='One row per product, not one per size: 20L, 30L, 50L. A shop taps in only the ones it stocks.',
+    )
+    colour_options = forms.CharField(
+        label='Colours this comes in (rangi)', required=False,
+        help_text='e.g. nyekundu, buluu. Leave blank when the product does not come in colours.',
+    )
 
     class Meta:
         model = MasterProduct
@@ -94,6 +108,12 @@ class MasterProductAdminForm(forms.ModelForm):
         for field in ('category_name', 'section', 'niche'):
             self.fields[field].required = False
             self.fields[field].widget = forms.HiddenInput()
+
+        # ``model_to_dict`` would hand the JSON column to a text box as a Python repr, so
+        # the row's own sizes go back the way a person typed them.
+        sizes, colours = variant_lists(self.instance)
+        self.initial['size_options'] = ', '.join(option['value'] for option in sizes)
+        self.initial['colour_options'] = ', '.join(option['value'] for option in colours)
 
         if self.instance.pk:
             match = self._matching_category(categories)
@@ -134,17 +154,31 @@ class MasterProductAdminForm(forms.ModelForm):
         if 'attributes' in cleaned:
             cleaned['attributes'] = coerce_answers(
                 fields_of(category), cleaned.get('attributes') or {})
+        for column in ('size_options', 'colour_options'):
+            if column in cleaned:
+                cleaned[column] = clean_variant_options(cleaned[column])
 
         name = (cleaned.get('name') or '').strip()
         if name:
             clash = catalog_name_clash(name, cleaned.get('brand') or '', exclude=self.instance)
             if clash is not None:
-                hint = variant_hint(clash)
+                # The sizes this very filing offers, so the message can point at the row it
+                # clashed with instead of telling the typist to invent a second name.
+                values = variant_answers(cleaned.get('attributes'))
+                for column in ('size_options', 'colour_options'):
+                    values += [option['value'] for option in cleaned.get(column) or []]
+                hint = variant_advice(clash, values)
                 self.add_error('name', (
                     f'"{str(clash).strip()}" is already in the catalogue as {clash.review_status}. '
                     'Edit that row instead of adding a second one.'
                     + (f' {hint}' if hint else '')
                 ))
+            else:
+                # "Ndoo 50L" beside a row "Ndoo" stocked in 20L and 30L: the names differ, so the
+                # guard above is blind to it and the family splits in every shop's picker.
+                variant = catalog_variant_clash(name, cleaned.get('brand') or '', exclude=self.instance)
+                if variant:
+                    self.add_error('name', variant)
         other = catalog_barcode_clash(cleaned.get('barcode'), exclude=self.instance)
         if other is not None:
             self.add_error('barcode', f'That code is already filed under "{str(other).strip()}".')

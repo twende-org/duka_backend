@@ -4,7 +4,7 @@ One sheet per vertical. Fill it, check it, then it goes into the shared catalogu
 where a lead turns it on for shops. Nothing reaches a merchant until a lead says so.
 
 Copy [catalog-template.csv](catalog-template.csv) into Google Sheets
-(`File → Import → Upload`), or add the same seven columns to the sheet you already have.
+(`File → Import → Upload`), or add the same columns to the sheet you already have.
 
 ## The columns
 
@@ -18,15 +18,36 @@ Copy [catalog-template.csv](catalog-template.csv) into Google Sheets
 | `image_url` | A link to a photo, if there is one. | Picha |
 | `warranty` | e.g. `1 year`, `6 months`. Leave blank for groceries. | Dhamana |
 | `requires_imei` | `yes` only for phones and anything with an IMEI. | IMEI |
+| `sizes` | Optional. Every size this one product comes in. | Saizi |
+| `colours` | Optional. Every colour it comes in. | Rangi |
 
 Example rows:
 
 ```csv
-name,brand,category,section,barcode,image_url,warranty,requires_imei
-Sunco Cooking Oil 5L,Sunco,Cooking Oil,food,6001234567899,,1 year,
-Fresh Pilot Lake Milk 500ml,Pilot Lake,Dairy,food,,,,
-Tecno Spark 20 128GB,Tecno,Smartphones,electronics,,https://example.com/spark20.jpg,1 year,yes
+name,brand,category,section,barcode,image_url,warranty,requires_imei,sizes,colours
+Sunco Cooking Oil,Sunco,Cooking Oil,food,6001234567899,,1 year,,1L · 2L · 5L,
+Fresh Pilot Lake Milk,Pilot Lake,Dairy,food,,,,,500ml · 1L,
+Tecno Spark 20,Tecno,Smartphones,electronics,,https://example.com/spark20.jpg,1 year,yes,64GB · 128GB,bluu · nyeupe
 ```
+
+## One row per product, not per size
+
+`Sunco Cooking Oil` is one product that happens to come in three sizes, so it is one
+row with `1L · 2L · 5L` in the `sizes` column — **not** three rows called
+`Sunco Cooking Oil 1L`, `2L`, `5L`. Separately sized rows split one product in every
+shop's picker, and a shop can only stock the half the sheet happened to file.
+
+- Write each size the way it is printed on the packet: `20L`, `500ml`, `UK42`, `128GB`.
+- A size goes in `sizes` (or a colour in `colours`) even when the packet also prints it
+  in the name. The name stays the plain product name.
+- `sizes` and `colours` are two columns; a shop chooses from each, so do not mix them
+  (`sizes` = `nyekundu` will confuse the picker).
+- Sizes that carry their own barcode take it in the same cell as the size only if a lead
+  types it in the catalog tab — a sheet keeps one `barcode` per row for the main pack.
+
+A sheet row that wears a size the catalogue already holds under another row — `Ndoo 50L`
+beside an `Ndoo` that lists `20L · 30L` — is refused, and the report names the row and the
+sizes it offers, because two hundred pasted rows get fixed in the sheet, not in the queue.
 
 ## Which shelf words are allowed
 
@@ -62,7 +83,8 @@ catalog tab, one row at a time.
 ## What gets refused, and why
 
 - **The same product twice** — `Sunco 5L` and `sunco 5l` are one product, so is the
-  same brand and name in a different vertical. Edit the row that exists.
+  same brand and name in a different vertical, and so is `Sunco 10L` next to a filed row
+  that already lists `5L · 10L`. Edit the row that exists instead of filing beside it.
 - **A barcode already filed** under another product, or one with a wrong check digit
   (a till would sell the wrong item against it). A shop's own code like `SNK-05` is fine.
 - **A shelf word nobody listed**, or one listed in a different vertical.

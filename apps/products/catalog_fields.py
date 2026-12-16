@@ -591,6 +591,45 @@ def name_anchor(text) -> str:
     return max(words, key=len) if words else ''
 
 
+_SIZE_LIKE = re.compile(r'^(\d+(?:[.,]\d+)?)([a-z]+)$')
+
+#: The colour words a name can be carrying instead of a product. Deliberately short: a
+#: leftover word only counts as a variant when the catalogue has evidence for it, and a list
+#: that tries to hold every colour English and Swahili can spell turns an unrelated second
+#: word into a size nobody meant. Unknown spellings stay filable as their own row.
+COLOUR_WORDS = {
+    'nyekundu', 'red', 'bluu', 'buluu', 'blue', 'nyeupe', 'white', 'black', 'nyasi', 'nyasani',
+    'green', 'kijani', 'njano', 'yellow', 'kahawia', 'brown', 'zambarau', 'purple',
+    'newembe', 'pink', 'orange', 'ntuza', 'grey', 'gray', 'gold', 'kauri', 'silver',
+    'fedha', 'beige', 'maroon', 'khaki', 'cream',
+}
+
+
+def measure_like(text) -> bool:
+    """Whether a folded word is a count wearing a unit: "30l", "5kg", "128gb".
+
+    A bare number is not enough. "Spark 20" and "Spark 30" are two phones, while "Ndoo 20L"
+    and "Ndoo 30L" are one bucket twice, and the difference is whether the leftover carries
+    the unit the row already lists its sizes in.
+    """
+    match = _SIZE_LIKE.match(' '.join(str(text or '').split()).lower())
+    return bool(match) and bool(measure_word(match.group(2)))
+
+
+def option_shape(text) -> str:
+    """A size written as its pattern of digits and letters: "UK42" is "aa##", "30litre" is "##aaaa".
+
+    Sizes that are not measures — shoe fittings, rim diameters, "Kids 30" — carry no unit this
+    module can recognise, so the only honest evidence of what shape a product's sizes take is
+    the list on its own row. A leftover word matching that pattern is the next size in the same
+    dimension; one that does not is a different word, and the filing stands.
+    """
+    folded = fold_measures(text).lower()
+    if not any(char.isdigit() for char in folded):
+        return ''
+    return ''.join('#' if char.isdigit() else 'a' if char.isalpha() else '?' for char in folded)
+
+
 def normalize_condition(value) -> str:
     """One of the model's own condition choices, or '' when the answer is not one."""
     text = _phrase(value).lower()
@@ -755,30 +794,128 @@ def product_columns_from_specs(attributes) -> dict:
     return columns
 
 
-def variant_hint(row) -> str:
-    """The naming rule for a shelf that is stocked by size or colour.
+#: How many sizes or colours one row may offer, and how wide each is allowed to be. A row
+#: with more than this is a typist describing the whole catalogue instead of one product, and
+#: a picker that scrolls forever is not a picker. Inherited from the detail-chip limits the
+#: lead's own options already use, so the desk has one number to remember.
+VARIANT_MAX = OPTIONS_MAX
+VARIANT_VALUE_MAX = OPTION_MAX
+VARIANT_BARCODE_MAX = 100
 
-    Identity is brand + name, so the second size of a shoe has to differ in its
-    name or the duplicate guard sends the typist away. "Edit that row instead" —
-    right for a real duplicate — reads as a dead end here, because the typist is
-    holding a genuinely different product.
 
-    Only a row that never picked its size up into the name needs telling: when the
-    filed name already carries the answer, the two really are the same product and
-    advice to rename it would be wrong.
+def clean_variant_options(raw) -> list:
+    """Sizes or colours, from anything a client or a spreadsheet sends, into one shape.
+
+    Accepts a list of strings, a "20L · 30L · 50L" run, or entries that already carry a
+    barcode, and returns ``[{"value": "30L", "barcode": ""}]``. A value keeps the typist's
+    spelling — a shoe is "UK 43" and a colour is "nyekundu", neither of which is a measure
+    this module can canonicalise — but two values are *compared* folded, which is the whole
+    point: "20L" and "20 litres" are one size, and filing them as two is the duplicate this
+    feature exists to stop.
     """
+    if raw in (None, '', {}, []):
+        return []
+    if isinstance(raw, str):
+        raw = re.split(r'[,\n;|·]+', raw)
+    if isinstance(raw, dict):
+        raw = list(raw.values())
+    if not isinstance(raw, (list, tuple)):
+        return []
+
+    out, seen = [], set()
+    for item in raw:
+        value, barcode = '', ''
+        if isinstance(item, dict):
+            value = str(item.get('value') or item.get('name') or item.get('label') or '')
+            barcode = str(item.get('barcode') or '')
+        elif isinstance(item, (str, int, float)) and not isinstance(item, bool):
+            value = str(item)
+        else:
+            continue
+        value = ' '.join(value.split()).strip(' -·,;')[:VARIANT_VALUE_MAX]
+        # A size has to say something: a letter or a non-zero digit. ``0``, ``"-"`` and a cell
+        # that holds only punctuation are the shapes a spreadsheet exports when nobody filled
+        # the column in, and a chip reading "0" on a merchant's picker is worse than no chip.
+        if not re.search(r'[a-z1-9]', value.lower()):
+            continue
+        folded = fold_measures(value).lower()
+        if not folded or folded in seen or len(out) >= VARIANT_MAX:
+            continue
+        seen.add(folded)
+        out.append({'value': value, 'barcode': ' '.join(barcode.split())[:VARIANT_BARCODE_MAX]})
+    return out
+
+
+def variant_lists(row) -> tuple:
+    """``(sizes, colours)`` a row offers, each as stored entries.
+
+    One place reads the two columns, so a row that predates them — ``NULL`` in the JSON
+    column, or a row whose lists arrived as a comma-run from a spreadsheet — reaches every
+    caller as a list of ``{"value", "barcode"}`` dicts rather than making each one test.
+    """
+    return (clean_variant_options(getattr(row, 'size_options', None)),
+            clean_variant_options(getattr(row, 'colour_options', None)))
+
+
+def offers_variant(row, value) -> bool:
+    """Whether this row already offers the size or colour a new filing is reaching for.
+
+    The row's own spec answers count alongside its option lists: a row filed "Ndoo / Saizi
+    20L" before variants existed does offer 20L, and telling the typist to add it to a list
+    would send them editing a row that already says it.
+    """
+    wanted = fold_measures(value).lower()
+    if not wanted:
+        return False
     answers = getattr(row, 'attributes', None)
     answers = answers if isinstance(answers, dict) else {}
-    name = ' '.join(str(getattr(row, 'name', '') or '').split())
-    for key, label in (('size', 'size'), ('colour', 'colour'), ('color', 'colour')):
+    sizes, colours = variant_lists(row)
+    held = [option['value'] for option in (*sizes, *colours)]
+    held += [answers.get(key) for key in ('size', 'colour', 'color')]
+    return wanted in {fold_measures(hold).lower() for hold in held if hold}
+
+
+def variant_answers(answers) -> list:
+    """The size and colour a filing states, as typed, sizes first."""
+    answers = answers if isinstance(answers, dict) else {}
+    out = []
+    for key in ('size', 'colour', 'color'):
         value = ' '.join(str(answers.get(key) or '').split())
-        if not value:
-            continue
-        if value.lower() in name.lower():
-            return ''
-        return (f'This shelf is stocked by {label}: name each row after its {label}, '
-                f'like "{name} {value}", or the next {label} files as a duplicate of this one.')
-    return ''
+        if value and value.lower() not in {kept.lower() for kept in out}:
+            out.append(value)
+    return out
+
+
+def variant_advice(row, values=None, named: bool = False) -> str:
+    """Where the second size of an existing product goes, in one sentence.
+
+    Replaces the instruction to name a row after its size. That rule let one typist's typing
+    create a shelf: "Ndoo 20L" and "Ndoo 30L" are two master rows, so a lead who approved one
+    size had approved a product the shop does not sell, and every merchant saw one family
+    split down the picker. The sizes live on the row now, and the rep taps the ones that shop
+    stocks.
+
+    ``named`` puts the row in front of the sentence for a caller that has not introduced it
+    yet; the filing doors already quote the row they clashed with, and a second mention reads
+    like two different products are being discussed.
+
+    Silent when the value is already on offer: there the plain "edit that row instead"
+    message is the right answer, and advice pointing at a list that already holds the value
+    would send the typist editing for nothing.
+    """
+    sizes, colours = variant_lists(row)
+    listed = [option['value'] for option in (*sizes, *colours)]
+    wanted = [str(value).strip() for value in (values or [])
+              if str(value).strip() and not offers_variant(row, value)]
+    if not wanted:
+        return ''
+    quoted = ' or '.join(f'"{value}"' for value in wanted[:2])
+    lead = f'"{str(row).strip()}" is already in the catalogue. ' if named else ''
+    if listed:
+        return (lead + f'It comes in {", ".join(listed)}. Add {quoted} to that row\'s Saizi / Rangi '
+                'list instead of filing a second row, so every shop can choose it too.')
+    return (lead + f'{quoted} is a size or colour, not a different product. Put it on that row\'s '
+            'Saizi / Rangi list instead of filing a second row.')
 
 
 def defaults_for(section_key: str, word_name: str = '') -> list:

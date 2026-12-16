@@ -17,7 +17,9 @@ from apps.products.catalog_fields import (
     FIELD_ALIASES, UNIT_TRACKED_WORDS, fields_of, value_for_key,
 )
 from apps.products.models import CatalogCategory
-from apps.products.services import catalog_barcode_clash, catalog_clash_payload, catalog_name_clash
+from apps.products.services import (
+    catalog_barcode_clash, catalog_clash_payload, catalog_name_clash, catalog_variant_payload,
+)
 
 #: A photo of a shelf legitimately holds twenty products; more than that is the model
 #: inventing rows, and every one of them costs a typist review time.
@@ -94,9 +96,16 @@ def _match_word(answer, index, words, section_key: str = ''):
 
 def _clash(answer):
     """Whether filing this draft would be refused, and what it collides with."""
-    clash = catalog_name_clash(answer.get('name', ''), answer.get('brand', ''))
+    name, brand = answer.get('name', ''), answer.get('brand', '')
+    clash = catalog_name_clash(name, brand)
     if clash is not None:
-        return catalog_clash_payload(clash, 'name', typed_name=answer.get('name', ''))
+        return catalog_clash_payload(clash, 'name', typed_name=name)
+    # A model that read "Ndoo 20L" off a carton is filing the second size of a product the
+    # catalogue already holds under one row, so the photo desk warns about it the same way the
+    # typing desk does. The reader is not asked to know which sizes a product comes in.
+    variant = catalog_variant_payload(name, brand)
+    if variant is not None:
+        return variant
     return catalog_clash_payload(catalog_barcode_clash(answer.get('barcode', '')), 'barcode')
 
 

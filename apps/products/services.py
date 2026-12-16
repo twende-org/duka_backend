@@ -6,7 +6,10 @@ from django.db import IntegrityError, transaction
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from .models import Inventory, InventoryMovement, MasterProduct, Product, Branch, Category, InventorySerialItem
-from .catalog_fields import fold_measures, name_anchor, product_columns_from_specs
+from .catalog_fields import (
+    COLOUR_WORDS, fold_measures, measure_like, name_anchor, offers_variant, option_shape,
+    product_columns_from_specs, variant_advice, variant_lists,
+)
 
 
 def catalog_identity(brand, name) -> str:
@@ -49,6 +52,128 @@ def catalog_name_clash(name, brand, exclude=None):
     return next((row for row in rows if catalog_identity(row.brand, row.name) == folded), None)
 
 
+def catalog_family_clash(name, brand, exclude=None):
+    """An existing row that this filing is a size or colour of, and what is left over.
+
+    Identity is brand + name, so a size written into the name is what a typist reaches for to
+    get past the duplicate guard: "Ndoo 20L" and "Ndoo 30L" file as two products, a lead
+    approves one of them, and every shop that opens the picker sees one bucket split in two.
+    The sizes belong on the row, so a filing that adds one to a row that already lists its own
+    is sent back to that row's list instead.
+
+    Only a row carrying an option list is a family. The 222 rows that came out of the old
+    import list nothing, so filing next to one behaves exactly as it did before this existed.
+    """
+    words = set(fold_measures(f'{brand or ""} {name or ""}').split())
+    if not words:
+        return None
+    tidy = ' '.join(str(name).split())
+    anchor = name_anchor(tidy)
+    rows = MasterProduct.objects.filter(name__icontains=anchor) if anchor else (
+        MasterProduct.objects.filter(name__iexact=tidy))
+    rows = rows.exclude(review_status='rejected').order_by('created_at')
+    if exclude is not None and getattr(exclude, 'pk', None) is not None:
+        rows = rows.exclude(pk=exclude.pk)
+    for row in rows:
+        sizes, colours = variant_lists(row)
+        if not (sizes or colours):
+            continue
+        listed = [option['value'] for option in (*sizes, *colours)]
+        folded_listed = {fold_measures(value).lower() for value in listed}
+        # The shapes the row's own sizes take, so "UK43" is recognised as the next fitting
+        # beside a row listing UK42 — a shoe size has no unit for :func:`measure_like` to see.
+        shapes = {shape for shape in (option_shape(value) for value in listed) if shape}
+        held = set(fold_measures(f'{row.brand or ""} {row.name or ""}').split())
+        extra = sorted(words - held)
+        if held - words or not extra:
+            continue
+        # Every leftover word has to be a size or a colour, or this is simply a different
+        # product that shares the row's name: "kadi mtandao" is a network card, not a size of
+        # the "kadi" already on the shelf.
+        if not all(measure_like(word) or word in COLOUR_WORDS or word in folded_listed
+                   or option_shape(word) in shapes for word in extra):
+            continue
+        # Said back the way it was typed. The fold turns "50L", "lita 50" and "50 litres" into
+        # one token, and the message has to name the word the typist is looking at on their own
+        # screen — or it reads as though the catalogue invented a size nobody filed.
+        held_raw = {word.casefold() for word in f'{row.brand or ""} {row.name or ""}'.split()}
+        typed = ' '.join(word for word in f'{brand or ""} {name or ""}'.split()
+                         if word.casefold() not in held_raw)
+        return row, listed, (typed or ' '.join(extra))
+    return None
+
+
+def catalog_variant_clash(name, brand, exclude=None) -> str:
+    """The sentence that turns a size-of-an-existing-product filing away, or '' if it stands alone.
+
+    One builder because the typing form, the admin form, the spreadsheet and the photo reader
+    all refuse the same thing. A second spelling of the guard is how a row passes one door and
+    fails the next.
+    """
+    found = catalog_family_clash(name, brand, exclude=exclude)
+    if found is None:
+        return ''
+    row, listed, typed = found
+    advice = variant_advice(row, [typed], named=True)
+    if advice:
+        return advice
+    # Nothing left over is new: the filing is a size the row already offers, written into a
+    # second name. That is the duplicate the guard was always meant to catch, said plainly.
+    return (f'"{str(row).strip()}" is already in the catalogue as {row.review_status} and comes in '
+            f'{", ".join(listed)}, so "{typed}" is the same product twice. Edit that row instead of '
+            'filing a second one.')
+
+
+def _offered_list(row, typed: str) -> list:
+    """The one list a filing would join: sizes for "40L", colours for "nyekundu".
+
+    A row that offers both answers two questions, and the desk line "It comes in 20L, 30L,
+    nyekundu" beside a typist holding a size invites them to add a colour to Saizi. The guard
+    already knows which kind the leftover word is, so the payload says the same thing back.
+    """
+    sizes, colours = variant_lists(row)
+    size_values = [option['value'] for option in sizes]
+    colour_values = [option['value'] for option in colours]
+    needle = ' '.join(str(typed).split()).lower()
+    folded = fold_measures(needle).lower()
+
+    def held_by(values):
+        return any(fold_measures(value).lower() == folded for value in values)
+
+    if size_values and (held_by(size_values) or measure_like(needle)):
+        return size_values
+    if colour_values and (needle in COLOUR_WORDS or held_by(colour_values)):
+        return colour_values
+    if size_values and not colour_values:
+        return size_values
+    if colour_values and not size_values:
+        return colour_values
+    return [*size_values, *colour_values]
+
+
+def catalog_variant_payload(name, brand, exclude=None):
+    """The desk's warning that a filing is a size of a row the catalogue already holds.
+
+    The same shape as :func:`catalog_clash_payload`, carrying the row's own list and the words
+    this filing adds, so the merge can be offered while the form is still on screen instead of
+    arriving as a refusal after the typing.
+    """
+    found = catalog_family_clash(name, brand, exclude=exclude)
+    if found is None:
+        return None
+    row, listed, typed = found
+    offered = _offered_list(row, typed) or listed
+    message = variant_advice(row, [typed], named=True) or (
+        f'"{str(row).strip()}" is already in the catalogue and comes in {", ".join(offered)}, so '
+        f'"{typed}" is the same product twice. Edit that row instead of filing a second one.')
+    payload = catalog_clash_payload(row, 'name', typed_name=name)
+    payload.pop('sameSpelling', None)
+    payload['stockedIn'] = offered
+    payload['offering'] = [typed]
+    payload['message'] = message
+    return payload
+
+
 def catalog_barcode_clash(barcode, exclude=None):
     """The other row already carrying this code, if any. Blank codes never clash."""
     code = str(barcode or '').strip()
@@ -85,10 +210,13 @@ def catalog_clash_payload(row, reason: str, *, typed_name=None):
     return payload
 
 
-#: What one catalogue change is recorded as, and what ``restore`` puts back.
+#: What one catalogue change is recorded as, and what an undo is measured against. The option
+#: lists belong in there because a size list is the one edit a lead makes that a shop cannot
+#: rebuild from its own shelf: the trail has to show which sizes a row offered before the edit.
 CATALOG_SNAPSHOT_FIELDS = (
     'name', 'brand', 'category_name', 'niche', 'section', 'barcode', 'image_url',
-    'default_warranty', 'requires_imei', 'attributes', 'is_active', 'review_status',
+    'default_warranty', 'requires_imei', 'attributes', 'size_options', 'colour_options',
+    'is_active', 'review_status',
 )
 
 

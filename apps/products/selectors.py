@@ -254,3 +254,30 @@ def search_master_products(*, query: str = '', niche: str = None,
         )
 
     return search_queryset(products, query, MASTER_PRODUCT_SEARCH_FIELDS)
+
+
+def carried_variants(shop: Shop, master_ids) -> dict:
+    """Which sizes and colours this shop already stocks, per catalogue row.
+
+    ``alreadyAdded`` answers "does this shop carry the row" and is annotated in SQL. The chips
+    need the finer question — "which of these has the rep already tapped" — and the answer lives in
+    the shop's own product columns, spelled however that merchant wrote them. Read in Python over
+    one query for the page rather than in an aggregate, because Postgres and the local SQLite file
+    do not agree on the function that would do it in SQL, and a picker that breaks on one of them
+    is worse than a loop.
+
+    :returns: ``{master_id: {'sizes': [...], 'colours': [...]}}``, missing rows simply absent
+    """
+    if shop is None or not master_ids:
+        return {}
+
+    carried: dict = {}
+    for master_id, size, colour in Product.objects.filter(
+        shop=shop, master_product_id__in=list(master_ids), is_active=True,
+    ).values_list('master_product_id', 'size', 'color'):
+        row = carried.setdefault(str(master_id), {'sizes': [], 'colours': []})
+        for key, value in (('sizes', size), ('colours', colour)):
+            phrase = ' '.join(str(value or '').split())
+            if phrase and phrase.lower() not in {held.lower() for held in row[key]}:
+                row[key].append(phrase)
+    return carried

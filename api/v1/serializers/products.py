@@ -10,6 +10,7 @@ from apps.core.catalog_policy import can_write_section
 from apps.products.services import catalog_barcode_clash, catalog_name_clash, catalog_variant_clash
 from apps.products.catalog_fields import (
     clean_variant_options, coerce_answers, fields_of, variant_advice, variant_answers,
+    variant_lists,
 )
 from apps.core.legacy import LegacyPrimaryKeyRelatedField, app_id
 from django.contrib.auth import get_user_model
@@ -336,6 +337,10 @@ class MasterProductSerializer(serializers.ModelSerializer):
     colour_options = serializers.SerializerMethodField()
     sizeOptions = serializers.SerializerMethodField()
     colourOptions = serializers.SerializerMethodField()
+    # Which of those lists this shop has already tapped, so the picker shows a chip as stocked
+    # rather than inviting a second one beside it. Empty without a ``shopId`` on the request.
+    addedSizes = serializers.SerializerMethodField()
+    addedColours = serializers.SerializerMethodField()
 
     class Meta:
         model = MasterProduct
@@ -355,6 +360,12 @@ class MasterProductSerializer(serializers.ModelSerializer):
 
     get_sizeOptions = get_size_options
     get_colourOptions = get_colour_options
+
+    def get_addedSizes(self, row):
+        return self.context.get('carried', {}).get(str(row.pk), {}).get('sizes', [])
+
+    def get_addedColours(self, row):
+        return self.context.get('carried', {}).get(str(row.pk), {}).get('colours', [])
 
 
 #: How many details one catalogue row may carry. A word asks for a handful; the rest is
@@ -634,6 +645,31 @@ class SerialNumberInputSerializer(serializers.Serializer):
         return attrs
 
 
+class TapToAddVariantSerializer(serializers.Serializer):
+    """The chip a rep tapped: which size, and which colour, of one family row.
+
+    Both keys are optional and only the ones actually named narrow the match, so a shop that
+    stocks a bucket by size alone sends ``{"size": "30L"}`` instead of inventing a blank colour.
+    ``color`` is accepted beside ``colour`` because the shelf column this lands in is spelled that
+    way — a picker that has to guess the spelling is how two rows for one bucket appear.
+    """
+
+    size = serializers.CharField(required=False, allow_blank=True, max_length=40)
+    colour = serializers.CharField(required=False, allow_blank=True, max_length=40)
+    color = serializers.CharField(required=False, allow_blank=True, max_length=40)
+
+    def validate(self, attrs):
+        def phrase(value):
+            return ' '.join(str(value or '').split())
+
+        colour = phrase(attrs.get('colour')) or phrase(attrs.get('color'))
+        attrs.pop('color', None)
+        attrs['size'], attrs['colour'] = phrase(attrs.get('size')), colour
+        if not any(attrs.values()):
+            raise serializers.ValidationError('Name a size or a colour, or leave the variant out.')
+        return attrs
+
+
 class TapToAddItemSerializer(serializers.Serializer):
     """One catalogue line in a tap-to-add batch: what to add, at what price.
 
@@ -667,6 +703,8 @@ class TapToAddItemSerializer(serializers.Serializer):
         source='serial_items', child=SerialNumberInputSerializer(),
         required=False, allow_empty=False, max_length=500,
     )
+    variant = TapToAddVariantSerializer(required=False, allow_null=True)
+
     def validate(self, attrs):
         items = attrs.get('serial_items')
         numbers = attrs.get('imei_numbers')
@@ -679,6 +717,17 @@ class TapToAddItemSerializer(serializers.Serializer):
                 for number in numbers if str(number).strip()
             ]
         attrs.pop('imei_numbers', None)
+        chosen = attrs.pop('variant', None) or {}
+        if chosen:
+            master = attrs['master_product']
+            sizes, colours = variant_lists(master)
+            # A row nobody gave an option list to has no chip to tap. Refusing the variant rather
+            # than stocking a one-off keeps that row behaving on a shop shelf exactly as it does
+            # in the catalogue, which is the whole catalogue as it stands today.
+            if not sizes and not colours:
+                raise serializers.ValidationError(
+                    {'variant': f'"{master.name}" comes in one form; add it as it is.'})
+        attrs['variant'] = chosen
         return attrs
 
 

@@ -223,6 +223,9 @@ class CatalogEdit(CoreModel):
         ('rejected', 'Rejected'),
         ('retired', 'Switched off'),
         ('restored', 'Restored'),
+        # A shop stocking a size the row never offered. This is an ask about the row rather than
+        # a change to it: the rep's shelf is already written, and the catalogue stays the lead's.
+        ('requested', 'Shop asked for a variant'),
     )
     master_product = models.ForeignKey(
         MasterProduct, on_delete=models.CASCADE, related_name='edits',

@@ -32,7 +32,7 @@ from apps.products.services import (
     came_from_ai, catalog_snapshot, grant_catalog_credit, log_catalog_edit, payout_board,
     payout_rate, record_ai_drafts, register_serial_items, typed_work, void_catalog_credits,
 )
-from apps.products.selectors import catalog_facets, search_master_products
+from apps.products.selectors import carried_variants, catalog_facets, search_master_products
 # pyrefly: ignore [missing-import]
 from apps.core.permissions import IsCatalogCurator, IsCatalogLead, IsPlatformAdmin
 # pyrefly: ignore [missing-import]
@@ -208,10 +208,21 @@ class ProductViewSet(LegacyLookupMixin, ShopScopedQuerysetMixin, viewsets.ModelV
             raise DRFValidationError(
                 {"detail": list(e.messages) if hasattr(e, 'messages') else str(e)})
 
-        return Response(
-            {'products': ProductSerializer(products, many=True).data},
-            status=status.HTTP_201_CREATED,
-        )
+        return Response({
+            'products': ProductSerializer(products, many=True).data,
+            # What the tap actually did, since two sizes of one row arriving side by side looks
+            # like nothing from the product list alone — and a size this shop stocks that the
+            # catalogue never filed is worth saying out loud, because that is what tells the
+            # merchant their ask reached a lead rather than vanishing into the shelf.
+            'summary': {
+                'added': sum(1 for product in products if product.tap_outcome == 'added'),
+                'restocked': sum(1 for product in products if product.tap_outcome == 'restocked'),
+                'requested': [
+                    {'product': product.name, 'kind': ask['kind'], 'value': ask['value']}
+                    for product in products for ask in product.tap_requested
+                ],
+            },
+        }, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['get', 'post'], url_path='serials')
     def serials(self, request, pk=None):
@@ -320,7 +331,12 @@ class MasterProductSearchView(APIView):
         paginator = StandardPagination()
         paginator.page_size = CATALOG_PAGE_SIZE
         page = paginator.paginate_queryset(results, request, view=self)
-        serializer = MasterProductSerializer(page if page is not None else results, many=True)
+        rows = list(page if page is not None else results)
+        serializer = MasterProductSerializer(rows, many=True, context={
+            # Each chip marks itself added from what this shop already carries, so a rep who
+            # stocked the 20L last week sees it tapped instead of tapping a second bucket.
+            'carried': carried_variants(shop, [row.pk for row in rows]),
+        })
         return paginator.get_paginated_response(serializer.data)
 
 

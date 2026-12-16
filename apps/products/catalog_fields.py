@@ -918,6 +918,53 @@ def variant_advice(row, values=None, named: bool = False) -> str:
             'Saizi / Rangi list instead of filing a second row.')
 
 
+def variant_choice(row, raw) -> dict:
+    """What one shop tap chose, resolved against the sizes and colours the row offers.
+
+    A rep taps a chip, so the value usually arrives already spelled the way the lead filed it.
+    Two other things arrive too: a phone that adds a space, which must not read as a different
+    size and put a second "Ndoo 30L" on the shelf beside the first, and a value the catalogue has
+    never heard of — the escape hatch a shop uses when it stocks a size nobody filed. The second
+    is what ``offered`` says false for, and it is the only tap worth telling a lead about.
+
+    The row's spelling wins whenever the two fold to one size, because the picker marks a chip as
+    added by comparing spellings: a shelf row reading "lita 20" under a chip reading "20L" would
+    offer the same bucket twice.
+    """
+    raw = raw if isinstance(raw, dict) else {}
+    sizes, colours = variant_lists(row)
+
+    def resolve(kind, value):
+        value = ' '.join(str(value or '').split()).strip(' -·,;')[:VARIANT_VALUE_MAX]
+        if not value:
+            return {'value': '', 'offered': False, 'barcode': ''}
+        folded = fold_measures(value).lower()
+        for option in (sizes if kind == 'size' else colours):
+            if fold_measures(option['value']).lower() == folded:
+                return {'value': option['value'], 'offered': True, 'barcode': option['barcode']}
+        return {'value': value, 'offered': offers_variant(row, value), 'barcode': ''}
+
+    size = resolve('size', raw.get('size'))
+    colour = resolve('colour', raw.get('colour') or raw.get('color'))
+    return {
+        'size': size, 'colour': colour,
+        'phrase': ' '.join(value['value'] for value in (size, colour) if value['value']),
+        'unlisted': [{'kind': kind, 'value': value['value']}
+                     for kind, value in (('size', size), ('colour', colour))
+                     if value['value'] and not value['offered']],
+    }
+
+
+def variant_label(name, chosen) -> str:
+    """A shop row's own name: the product, then the size and colour this tap stocked.
+
+    Only the catalogue row stays generic. A merchant's shelf has to say which bucket it holds,
+    because the till, the receipt and the search box all read this one string.
+    """
+    phrase = ' '.join(str((chosen or {}).get('phrase') or '').split())
+    return f'{str(name).strip()} {phrase}'.strip()[:255]
+
+
 def defaults_for(section_key: str, word_name: str = '') -> list:
     """The field list a word uses when its own ``fields`` column is empty."""
     named = WORD_FIELDS.get(section_key) or {}

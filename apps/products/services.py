@@ -8,7 +8,7 @@ from django.utils import timezone
 from .models import Inventory, InventoryMovement, MasterProduct, Product, Branch, Category, InventorySerialItem
 from .catalog_fields import (
     COLOUR_WORDS, fold_measures, measure_like, name_anchor, offers_variant, option_shape,
-    product_columns_from_specs, variant_advice, variant_lists,
+    product_columns_from_specs, variant_advice, variant_choice, variant_label, variant_lists,
 )
 
 
@@ -869,6 +869,58 @@ def _reject_taken_imeis(shop, imeis):
         )
 
 
+def _carried_variant(shop, master, size: str, colour: str):
+    """The shelf row this tap should restock, if the shop already carries that variant.
+
+    One catalogue row used to mean one shelf row, which is what a row with no sizes still
+    means today — that behaviour has to survive untouched for the 222 electronics rows and for a
+    picker built before variants existed. Once a rep chooses a size the match widens to the
+    variant: 20L and 30L sit side by side, and re-tapping 30L stocks the 30L already there.
+
+    Spellings are compared folded, because "20 Litres" on the merchant's shelf and the "20L"
+    they tap are one bucket, and answering that tap with a twin is how a product ends up priced
+    twice. A row carrying no size at all is *left alone* rather than relabelled: it may well hold
+    the other size, and moving a shelf's stock under it is not what a tap for a new size promises.
+
+    A tap naming only a size matches any row of that family carrying it, whatever colour it
+    holds, because the merchant's question is "do I already stock a 30L here".
+    """
+    rows = Product.objects.filter(
+        shop=shop, master_product=master, is_active=True).order_by('created_at')
+    if not (size or colour):
+        return rows.first()
+
+    wanted = [fold_measures(value).lower() for value in (size, colour)]
+    for product in rows:
+        held = [fold_measures(product.size or '').lower(),
+                fold_measures(product.color or '').lower()]
+        if all(not want or held[position] == want for position, want in enumerate(wanted)):
+            return product
+    return None
+
+
+def _report_shop_variant(shop, row, user, request):
+    """Tell the lead this shop stocks a size or colour the catalogue never filed.
+
+    The escape hatch stays one-way: the shelf gets its row immediately, and the catalogue hears
+    about it without the rep writing a message anyone has to find. ``CatalogEdit`` is already the
+    trail a lead reads, so the ask lands there against the family row. One line per shop and
+    value, because restocking the same 60L every week would otherwise shout at the lead again.
+    """
+    from .models import CatalogEdit
+
+    asked = CatalogEdit.objects.filter(
+        master_product=row, action='requested',
+        after__shop=str(shop.pk), after__kind=request['kind'], after__value=request['value'],
+    ).exists()
+    if asked:
+        return None
+    return log_catalog_edit(row, user, action='requested', before={}, after={
+        'shop': str(shop.pk), 'shop_name': shop.name,
+        'kind': request['kind'], 'value': request['value'],
+    })
+
+
 def bulk_tap_to_add_products(shop, user, branch, items_payload):
     """Add catalogue rows to one shop in a single tap (spec Phase 1).
 
@@ -878,10 +930,13 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
     ``attributes`` — and ``category_name`` resolves into (or creates) the shop's
     own per-shop :class:`Category`, exactly as the intake apply step does.
 
-    Idempotent on ``(shop, master_product)``: a second tap on the same catalogue
-    row refreshes the prices it was sent and stocks the existing product, rather
-    than creating a duplicate. Name, brand and barcode are never re-copied after
-    the first add — the merchant owns that row from then on.
+    Idempotent on ``(shop, master_product, chosen variant)``: a second tap on the same size
+    refreshes the prices it was sent and stocks the product that size already sits on, rather
+    than creating a duplicate, while 20L and 30L of one family row stand side by side as the two
+    shelves this shop actually owns. A tap naming a size the row never offered is still the
+    shop's own — it lands on the shelf and is reported to the lead, who decides whether every
+    shop gets to choose it too. Name, brand and barcode are never re-copied after the first add
+    — the merchant owns that row from then on.
 
     Stock enters through :func:`adjust_inventory`, so every unit is in the
     movement ledger. When a line carries IMEIs they are the authoritative count:
@@ -896,8 +951,11 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
     :param branch: Branch to stock; defaults to the shop's main (or first) branch
     :param items_payload: list of validated dicts with ``master_product`` and
         optional ``buying_price`` / ``selling_price`` / ``wholesale_price`` /
-        ``quantity`` / ``publish_to_directory`` / ``imei_numbers``
-    :returns: the touched :class:`Product` instances, in payload order
+        ``quantity`` / ``publish_to_directory`` / ``imei_numbers`` / ``variant``
+        (``{'size': '30L', 'colour': ''}`` — the chip the rep tapped)
+    :returns: the touched :class:`Product` instances, in payload order, each carrying
+        ``tap_outcome`` (``added``/``restocked``) and ``tap_requested`` (sizes this shop
+        stocks that the catalogue has never filed) so the door can say what a tap did
     """
     branch = _catalog_branch(shop, branch)
     if branch is None:
@@ -907,13 +965,20 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
 
     # --- pre-flight: validate the whole batch before writing any of it ---
     picked = []
-    seen_masters = set()
+    seen_rows = set()
     all_imeis = []
     for index, item in enumerate(items_payload, start=1):
         master = item['master_product']
-        if master.pk in seen_masters:
-            raise ValidationError(f'Item {index}: "{master.name}" was selected more than once.')
-        seen_masters.add(master.pk)
+        # Resolved before anything is written, not at the shelf: a size the phone spelled
+        # " lita 20 " is the row's "20L", and a batch that holds both is one line selected
+        # twice, not two sizes to stock.
+        chosen = item['variant'] = variant_choice(master, item.get('variant'))
+        label = variant_label(master.name, chosen)
+        key = (master.pk, fold_measures(chosen['size']['value']).lower(),
+               fold_measures(chosen['colour']['value']).lower())
+        if key in seen_rows:
+            raise ValidationError(f'Item {index}: "{label}" was selected more than once.')
+        seen_rows.add(key)
         if not master.is_active:
             raise ValidationError(f'Item {index}: "{master.name}" is no longer available in the catalog.')
 
@@ -971,7 +1036,12 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
             # The idempotency match only revives a product the merchant still
             # carries; after a soft delete a second tap starts a fresh row,
             # exactly as tapping after a Firestore delete did.
-            product = Product.objects.filter(shop=shop, master_product=master, is_active=True).first()
+            chosen = item['variant']
+            size = chosen['size']['value']
+            colour = chosen['colour']['value']
+            product = _carried_variant(shop, master, size, colour)
+            shelf_barcode = chosen['size']['barcode'] or chosen['colour']['barcode']
+            added = product is None
             if product is None:
                 # A shelf nobody gave a unit to is still counted in pieces. The
                 # fallback belongs inside this dict rather than as its own keyword
@@ -980,14 +1050,23 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
                 # row in the app that answers the question.
                 shelf_columns = product_columns_from_specs(master.attributes)
                 shelf_columns.setdefault('unit', 'pcs')
+                # The chip the rep tapped outranks the typist's details: a shelf stocked
+                # with 30L says 30L, so the till, the receipt and the picker all agree on
+                # which bucket this row is.
+                if size:
+                    shelf_columns['size'] = size
+                if colour:
+                    shelf_columns['color'] = colour
                 product = Product.objects.create(
                     shop=shop,
                     master_product=master,
                     category=category,
                     branch=branch,
-                    name=master.name[:255],
+                    name=variant_label(master.name, chosen),
                     brand=master.brand[:100],
-                    barcode=master.barcode[:100],
+                    # The code printed on a 30L bucket is the 30L's, so a till scanning it
+                    # finds the shelf it scanned instead of the family it belongs to.
+                    barcode=(shelf_barcode or master.barcode)[:100],
                     warranty=master.default_warranty[:255],
                     image_url=master.image_url,
                     requires_imei=master.requires_imei,
@@ -1026,12 +1105,23 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
                 # missing them, and the merchant is not going to delete and re-add it.
                 # Only a column this shop never filled is written: a value the merchant
                 # typed themselves outranks the catalogue's, as it does for the specs.
+                for column, answer in (('size', size), ('color', colour),
+                                       ('barcode', shelf_barcode)):
+                    if answer and getattr(product, column, None) in (None, ''):
+                        setattr(product, column, str(answer)[:100])
+                        changed.append(column)
                 for column, answer in product_columns_from_specs(master.attributes).items():
                     if getattr(product, column, None) in (None, ''):
                         setattr(product, column, answer)
                         changed.append(column)
                 if changed:
                     product.save(update_fields=changed + ['updated_at'])
+            product.tap_outcome = 'added' if added else 'restocked'
+            # Reported inside the same transaction: a batch that rolls back must not
+            # leave a lead holding a size nobody ended up stocking.
+            product.tap_requested = list(chosen['unlisted'])
+            for request in chosen['unlisted']:
+                _report_shop_variant(shop, master, user, request)
 
             if quantity:
                 adjust_inventory(

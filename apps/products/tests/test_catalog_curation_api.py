@@ -517,6 +517,179 @@ class VocabularyAndWorkListTests(CurationApiTests):
         self.assertEqual(response.status_code, 403)
 
 
+class ShelfWordFilterTests(CurationApiTests):
+    """``?category=<word id>`` — the desk's second level, Sehemu then Kundi.
+
+    A word owns its rows by name rather than by a foreign key, so the filter and the
+    pill's own count have to agree on the match: case-folded, and inside the vertical the
+    curator is reading. Refusing a word the caller cannot read is the part a filter cannot
+    get wrong, because the same name files rows in two verticals.
+    """
+
+    def names(self, client, **params):
+        response = client.get('/api/v1/catalog/master-products/', params)
+        self.assertEqual(response.status_code, 200, response.data)
+        return {row['name'] for row in response.data['results']}
+
+    def setUp(self):
+        super().setUp()
+        catalog('Sunco 5L', brand='Sunco', niche='food', category='Cooking Oil', section=self.food)
+        catalog('Kaskaz Ground', brand='Kaskaz', niche='food', category='Spices', section=self.food)
+        catalog('Tecno Spark 20', brand='Tecno', niche='electronics',
+                category='Smartphones', section=self.electronics)
+
+    def test_a_word_lists_only_the_rows_filed_under_it(self):
+        self.assertEqual(self.names(self.as_lead, category=str(self.oil.pk)), {'Sunco 5L'})
+
+    def test_the_word_still_matches_rows_filed_in_another_case(self):
+        # Nothing stops an imported or admin-filed row from carrying "cooking oil", and the
+        # shelf has to reach it — a pill that shows a row and filters to none reads as a
+        # broken desk, not as a row in the wrong case.
+        catalog('Lower case tin', brand='Pamolive', niche='food', category='cooking oil',
+                section=self.food)
+        self.assertEqual(
+            self.names(self.as_lead, category=str(self.oil.pk)), {'Sunco 5L', 'Lower case tin'})
+
+    def test_the_param_answers_to_every_spelling_the_app_sends(self):
+        self.assertEqual(self.names(self.as_lead, categoryId=str(self.oil.pk)), {'Sunco 5L'})
+        self.assertEqual(self.names(self.as_lead, category_id=str(self.oil.pk)), {'Sunco 5L'})
+
+    def test_a_blank_word_is_no_filter_at_all(self):
+        # Same as a blank ``section``: clearing the pill on the desk means "show the vertical".
+        self.assertEqual(self.names(self.as_lead, section='food', category=''),
+                         {'Sunco 5L', 'Kaskaz Ground'})
+
+    def test_the_word_filter_composes_with_vertical_state_and_search(self):
+        catalog('Sunco one litre', brand='Sunco', niche='food', category='Cooking Oil',
+                section=self.food, review_status='pending', is_active=False)
+        # Same word, another vertical: the desk sent ``section`` with the pill, and a shelf
+        # is one vertical's, never a name shared across the catalogue.
+        catalog('Sunco drum', brand='Sunco', niche='electronics', category='Cooking Oil',
+                section=self.electronics)
+        lead = self.as_lead
+        scoped = str(self.oil.pk)
+        self.assertEqual(self.names(lead, section='food', category=scoped),
+                         {'Sunco 5L', 'Sunco one litre'})
+        self.assertEqual(self.names(lead, section='food', category=scoped,
+                                    review_status='pending'), {'Sunco one litre'})
+        self.assertEqual(self.names(lead, section='food', category=scoped, search='5L'),
+                         {'Sunco 5L'})
+
+    def test_a_word_from_a_vertical_this_curator_cannot_read_is_refused(self):
+        # The food typist is handed a phones word id by nothing but a hand-made request.
+        # Rows must not arrive for a vertical they cannot open, and refusing is louder than
+        # an empty list, which they would report as "the shelf has nothing on it".
+        response = self.as_typist.get('/api/v1/catalog/master-products/',
+                                      {'category': str(self.phone_word.pk)})
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('not one you can read', str(response.data['detail']))
+        # Naming their own vertical does not smuggle the other one's shelf in.
+        hidden = self.as_typist.get('/api/v1/catalog/master-products/',
+                                    {'section': 'food', 'category': str(self.phone_word.pk)})
+        self.assertEqual(hidden.status_code, 403)
+
+    def test_a_word_that_does_not_exist_is_refused(self):
+        # A uuid-shaped id that matches no word, and one that is not an id at all, both say
+        # so: a mistyped param that quietly returns nobody's rows is the failure here.
+        import uuid
+
+        for value in ('not-a-word', str(uuid.uuid4())):
+            response = self.as_lead.get('/api/v1/catalog/master-products/', {'category': value})
+            self.assertEqual(response.status_code, 400, value)
+            self.assertIn('category', response.data)
+
+
+class ShelfWordCountTests(CurationApiTests):
+    """The two numbers on a pill: how many rows are live, and how many wait for a lead.
+
+    The desk counts a whole vertical at once so the pill cloud does not cost two queries
+    per shelf, and the batch answer has to match the single-word one the POST and PATCH
+    paths still use.
+    """
+
+    def words(self, client, section):
+        response = client.get('/api/v1/catalog/categories/', {'section': section})
+        self.assertEqual(response.status_code, 200, response.data)
+        return {row['name']: row for row in response.data['categories']}
+
+    def file(self, name, category, **kwargs):
+        """A row on the desk itself, so it carries the shelf's word and a real submitter."""
+        return self.create(self.as_typist, name=name, category=str(category.pk), **kwargs)
+
+    def test_a_pill_says_how_many_rows_wait_for_a_lead(self):
+        catalog('Live tin', brand='Sunco', niche='food', category='Cooking Oil', section=self.food)
+        # The second live row is filed under another spelling of the word: ``rows`` has always
+        # folded case, and ``pending`` is its sibling, so it folds the same way.
+        catalog('Second live tin', brand='Pwani', niche='food', category='cooking oil',
+                section=self.food)
+        catalog('Waiting tin', brand='Kokoo', niche='food', category='Cooking Oil',
+                section=self.food, review_status='pending', is_active=False)
+        catalog('Waiting pouch', brand='Fresh', niche='food', category='COOKING OIL',
+                section=self.food, review_status='pending', is_active=False)
+        # A rejected row is neither live nor waiting, and a row on another shelf belongs to
+        # that pill.
+        catalog('Judged tin', brand='Five', niche='food', category='Cooking Oil',
+                section=self.food, review_status='rejected', is_active=False)
+        catalog('Waiting spice', brand='Kaskaz', niche='food', category='Spices',
+                section=self.food, review_status='pending', is_active=False)
+
+        oils = self.words(self.as_typist, 'food')['Cooking Oil']
+        self.assertEqual(oils['rows'], 2)
+        self.assertEqual(oils['pending'], 2)
+        spices = self.words(self.as_typist, 'food')['Spices']
+        self.assertEqual((spices['rows'], spices['pending']), (0, 1))
+
+    def test_a_word_with_no_rows_of_its_own_reports_both_as_zero(self):
+        self.assertEqual(
+            (self.words(self.as_typist, 'food')['Sugar & Salt']['rows'],
+             self.words(self.as_typist, 'food')['Sugar & Salt']['pending']),
+            (0, 0))
+
+    def test_the_counts_a_new_word_answers_with_match_the_list(self):
+        added = self.as_lead.post('/api/v1/catalog/categories/',
+                                  {'section': 'food', 'name': 'Rice', 'nameSw': 'Mchele'},
+                                  format='json')
+        self.assertEqual(added.status_code, 201, added.data)
+        self.assertEqual((added.data['rows'], added.data['pending']), (0, 0))
+        word = CatalogCategory.objects.get(pk=added.data['id'])
+        # Filed through the desk, so the row is pending and switched off: the single-word
+        # count a PATCH answer uses must agree with the batch one the list uses.
+        self.file('Pishori 5kg', word, brand='Pishori')
+
+        patched = self.as_lead.patch(f'/api/v1/catalog/categories/{word.pk}/',
+                                     {'fields': [{'key': 'weight'}]}, format='json')
+        self.assertEqual(patched.status_code, 200, patched.data)
+        self.assertEqual((patched.data['rows'], patched.data['pending']), (0, 1))
+        listed = self.words(self.as_typist, 'food')['Rice']
+        self.assertEqual((listed['rows'], listed['pending']), (0, 1))
+
+    def test_the_word_list_does_not_cost_a_query_per_shelf(self):
+        # Two numbers asked per pill made the categories call grow with the vertical's word
+        # count — a dozen shelves, a dozen-and-a-bit round trips before the desk paints. The
+        # whole vertical is counted in one grouped query instead.
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        def measure():
+            with CaptureQueriesContext(connection) as captured:
+                listed = self.as_typist.get('/api/v1/catalog/categories/', {'section': 'food'})
+            return len(captured.captured_queries), listed.data['categories']
+
+        before, shelves = measure()
+        self.assertGreater(len(shelves), 4)
+        for index in range(12):
+            catalog(f'Sunco tin {index}', brand='Sunco', niche='food', category='Cooking Oil',
+                    section=self.food)
+            catalog(f'Kaskaz {index}', brand='Kaskaz', niche='food', category='Spices',
+                    section=self.food, review_status='pending', is_active=False)
+        after, recounted = measure()
+
+        self.assertLessEqual(after, before)
+        self.assertLess(after, len(shelves))
+        by_name = {row['name']: row for row in recounted}
+        self.assertEqual((by_name['Cooking Oil']['rows'], by_name['Spices']['pending']), (12, 12))
+
+
 class EditFeedAndCapTests(CurationApiTests):
     def test_the_edit_feed_is_lead_work(self):
         self.create(self.as_typist)

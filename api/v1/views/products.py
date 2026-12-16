@@ -12,7 +12,8 @@ from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import F, Q
+from django.db.models import Count, F, Q
+from django.db.models.functions import Lower
 from django.utils import timezone
 
 from apps.products.models import (
@@ -427,6 +428,10 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
         section = first_param(params, 'section')
         if section:
             rows = rows.filter(Q(section__key=section) | Q(section__isnull=True, niche=section))
+        # The desk's second level: a shelf word narrows the table to the rows filed under it.
+        category = first_param(params, 'category', 'categoryId', 'category_id')
+        if category:
+            rows = rows.filter(category_name__iexact=self._readable_word_name(category))
         review = first_param(params, 'review_status', 'reviewStatus')
         if review and review != 'all':
             wanted = [part.strip() for part in review.split(',') if part.strip()]
@@ -440,6 +445,31 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
                 Q(name__icontains=search) | Q(brand__icontains=search) | Q(barcode__icontains=search)
             )
         return rows
+
+    def _readable_word_name(self, raw):
+        """The shelf word a ``category`` param names, refusing one it may not read.
+
+        The word selects rows by name, so its own vertical is the only thing standing
+        between this filter and rows in a vertical the caller was not hired for — the
+        queryset is already section-scoped, and a word outside that scope is a refusal,
+        not a narrower list.
+
+        A bad id is an error rather than an ignored param: a typo that quietly returns
+        nothing reads as "this shelf is empty", which is the wrong answer to send to the
+        people whose job is to notice empty shelves.
+        """
+        pk = resolve_legacy_pk(CatalogCategory, raw)
+        # ``is_active`` is not part of the lookup: a retired word still names rows that
+        # exist, and hiding them would look like the rows had gone.
+        word = CatalogCategory.objects.select_related('section').filter(
+            pk=pk,
+        ).first() if pk else None
+        if word is None:
+            raise DRFValidationError({'category': 'No catalogue word with that id.'})
+        user = self.request.user
+        if not user.is_superuser and not can_read_section(user, word.section.key):
+            raise PermissionDenied('That vertical is not one you can read.')
+        return word.name
 
     def perform_create(self, serializer):
         self._raise_if_capped()
@@ -682,7 +712,47 @@ def _raise_if_too_many_fields(raw, fields):
         )})
 
 
-def _catalog_word_payload(word) -> dict:
+def _catalog_word_counts(section_key) -> dict:
+    """``{lowercased word: (live, pending)}`` for a whole vertical, in one query.
+
+    The desk lists every word of one section and shows both numbers on its pill, so the
+    counts are taken grouped instead of per word: two numbers times forty pills was eighty
+    round trips to answer one screen.
+
+    ``category_name`` is free text, so a word owns its rows by name and the grouping has to
+    fold case the way ``category_name__iexact`` does. ``Lower()`` groups the same on SQLite
+    and Postgres; a Postgres-only fold would count differently in local runs and tests.
+    """
+    counts = {}
+    # ``MasterProduct`` carries a default ordering, and a model's own ``order_by`` joins the
+    # GROUP BY of a ``values()`` aggregation — which would split every word into one row
+    # per product name.
+    for row in (
+        MasterProduct.objects.filter(section__key=section_key)
+        .annotate(word=Lower('category_name'))
+        .values('word')
+        .annotate(
+            live=Count('pk', filter=Q(is_active=True)),
+            pending=Count('pk', filter=Q(review_status='pending')),
+        )
+        .order_by()
+    ):
+        counts[row['word']] = (row['live'], row['pending'])
+    return counts
+
+
+def _single_word_counts(word) -> dict:
+    """Both numbers for one word, for the payload of a word nobody listed."""
+    rows = MasterProduct.objects.filter(
+        section__key=word.section.key, category_name__iexact=word.name,
+    )
+    return {word.name.lower(): (
+        rows.filter(is_active=True).count(),
+        rows.filter(review_status='pending').count(),
+    )}
+
+
+def _catalog_word_payload(word, counts=None) -> dict:
     """One shelf word as the desk needs it: its labels, its rows, its details.
 
     ``fields`` is always the list that applies, resolved from the word when a lead has
@@ -693,7 +763,12 @@ def _catalog_word_payload(word) -> dict:
     ``tracksSerials`` rides here for the same reason: which shelves are counted one unit
     at a time is decided in ``catalog_fields``, and a form carrying its own list of phone
     words would offer an IMEI switch on a bag of seed the day that list drifted.
+
+    ``counts`` is a map from :func:`_catalog_word_counts` for the word's own vertical; the
+    POST and PATCH answers describe a single word and count it directly.
     """
+    live, pending = (counts if counts is not None else _single_word_counts(word)).get(
+        word.name.lower(), (0, 0))
     return {
         'id': str(word.pk),
         'name': word.name,
@@ -702,9 +777,9 @@ def _catalog_word_payload(word) -> dict:
         'fields': fields_of(word),
         'ownFields': bool(word.fields),
         'tracksSerials': unit_tracked(word.section.key, word.name),
-        'rows': MasterProduct.objects.filter(
-            section__key=word.section.key, category_name__iexact=word.name, is_active=True,
-        ).count(),
+        # ``rows`` stays the live count: the desk sorts pills by it.
+        'rows': live,
+        'pending': pending,
     }
 
 
@@ -726,7 +801,8 @@ class CatalogCategoryListView(APIView):
             CatalogCategory.objects.filter(section__key=key, is_active=True)
             .select_related('section').order_by('sort_order', 'name')
         )
-        return Response({'categories': [_catalog_word_payload(word) for word in words]})
+        counts = _catalog_word_counts(key)
+        return Response({'categories': [_catalog_word_payload(word, counts) for word in words]})
 
     def post(self, request):
         if not is_lead(request.user):

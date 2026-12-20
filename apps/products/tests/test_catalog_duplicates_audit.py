@@ -1,8 +1,9 @@
-"""The duplicate scan that has to run before any uniqueness rule.
+"""The duplicate scan that had to run before the uniqueness rule could land.
 
 Order matters in production: a uniqueness rule applied over rows that already
 collide fails the migration and aborts the deploy mid-release, so this command
-exists to find the clashes first. These tests pin the two ways a naive scan
+exists to find the clashes first, and the rule landed behind it. It still runs, because a
+constraint cannot say which rows collide today or how much of the tree is empty. These tests pin the two ways a naive scan
 would lie — case/spacing variants it would miss, and the empty barcodes it must
 never treat as duplicates of each other.
 """
@@ -29,7 +30,11 @@ class CatalogDuplicateScanTests(TestCase):
 
     def test_the_same_product_typed_two_ways_is_one_clash(self):
         catalog('Spark 20', brand='Tecno')
-        catalog('  SPARK   20 ', brand=' tecno ')
+        # Filed as a rejection, because it is the only way a clash can still be built: a row's
+        # identity is unique among everything a merchant can be shown, so the collision left for
+        # the scan to find is one a lead turned down — and it has to be reported, because that is
+        # the twin a curator re-files and then forgets about.
+        catalog('  SPARK   20 ', brand=' tecno ', review_status='rejected')
         self.assertIn('Same brand and name: 1 clash(es)', run_scan())
 
     def test_a_reused_barcode_is_reported_even_for_different_products(self):
@@ -50,7 +55,7 @@ class CatalogDuplicateScanTests(TestCase):
         # Telling a duplicate from a successor needs this number: the row more
         # merchants carry is the one to keep.
         kept = catalog('Spark 20')
-        clash = catalog('SPARK 20 ', brand='Tecno')
+        clash = catalog('SPARK 20 ', brand='Tecno', review_status='rejected')
         shop, _, _ = make_shop('Phone Corner')
         gone, _, _ = make_shop('Closed Shop')
         Product.objects.create(shop=shop, name='Spark 20', master_product=kept, is_active=True)
@@ -61,11 +66,19 @@ class CatalogDuplicateScanTests(TestCase):
 
     def test_the_scan_writes_nothing(self):
         catalog('Spark 20')
-        catalog('Spark 20 ')
+        catalog('Spark 20 ', review_status='rejected')
         before = sorted(MasterProduct.objects.values_list('pk', 'name', 'barcode', 'is_active'))
         run_scan(coverage=True)
         self.assertEqual(
             before, sorted(MasterProduct.objects.values_list('pk', 'name', 'barcode', 'is_active')))
+
+    def test_a_row_whose_stored_identity_was_written_around_is_reported(self):
+        # A queryset ``update()`` skips ``save()``, which is the only thing keeping the row's own
+        # identity column in step with its name. The uniqueness rule reads that column, so a
+        # drifted row is a product the desk refuses under a spelling nobody can see.
+        row = catalog('Spark 20')
+        MasterProduct.objects.filter(pk=row.pk).update(name='Spark 40')
+        self.assertIn('stored identity disagrees with their own name: 1', run_scan())
 
 
 class CatalogCoverageTests(TestCase):

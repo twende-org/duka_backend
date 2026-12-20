@@ -6,6 +6,7 @@ from django.db.models.functions import Lower
 from apps.shops.models import Shop, Branch
 # pyrefly: ignore [missing-import]
 from apps.core.models import CoreModel
+from .catalog_fields import catalog_identity
 
 class Category(CoreModel):
     shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name='categories')
@@ -141,6 +142,11 @@ class MasterProduct(CoreModel):
 
     name = models.CharField(max_length=255, db_index=True)
     brand = models.CharField(max_length=100, blank=True, db_index=True)
+    # ``catalog_identity(brand, name)`` written down instead of recomputed on every filing.
+    # It is what lets the duplicate guard answer from an index rather than by walking the
+    # whole table, and what the database refuses a second live row on. Kept fresh by
+    # ``save()`` and backfilled by the migration that adds it.
+    identity_key = models.CharField(max_length=400, blank=True, default='', db_index=True)
     # Free text, not a FK: the shop-side ``Category`` rows are per-shop, so a
     # global taxonomy FK would either force a new shared table or break that
     # isolation. The tap-to-add service resolves this name into the shop's own
@@ -201,6 +207,22 @@ class MasterProduct(CoreModel):
     class Meta:
         ordering = ['name']
         verbose_name_plural = 'master products'
+        constraints = [
+            # One product, one row — counting every row a merchant could be shown. A rejected
+            # row sits outside the rule because the guard lets a curator re-file what a lead
+            # turned down, and an empty key means nothing was typed, which is no product.
+            models.UniqueConstraint(
+                fields=['identity_key'],
+                condition=~Q(review_status='rejected') & ~Q(identity_key=''),
+                name='uniq_master_identity_while_not_rejected',
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        # Derived on every write, so the column cannot fall behind the name it folds: the
+        # guard, the audit scan and the database rule all read this one value.
+        self.identity_key = catalog_identity(self.brand, self.name)
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.brand} {self.name}".strip()

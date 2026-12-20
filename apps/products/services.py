@@ -7,24 +7,10 @@ from django.core.exceptions import ValidationError
 from django.utils import timezone
 from .models import Inventory, InventoryMovement, MasterProduct, Product, Branch, Category, InventorySerialItem
 from .catalog_fields import (
-    COLOUR_WORDS, fold_measures, measure_like, name_anchor, offers_variant, option_shape,
-    product_columns_from_specs, variant_advice, variant_choice, variant_label, variant_lists,
+    COLOUR_WORDS, catalog_identity, fold_measures, measure_like, name_anchor, offers_variant,
+    option_shape, product_columns_from_specs, variant_advice, variant_choice, variant_label,
+    variant_lists,
 )
-
-
-def catalog_identity(brand, name) -> str:
-    """Brand and name folded to one spelling: "TECNO  spark 20" meets "Tecno Spark 20".
-
-    The duplicate scan, the curator form and the spreadsheet importer all answer
-    the same question — "is this row already in the catalogue?" — so they share one
-    rule. Two spellings of it is how a row passes one gate and fails the next.
-
-    Two things beyond case and spacing make a row a duplicate rather than a product: the size
-    written more than one way ("Ndoo 20L", "Ndoo lita 20") and the words written in a different
-    order. Both are folded away here, and only here, so the guard cannot decide one way on the
-    typing form and another way on the importer.
-    """
-    return ' '.join(sorted(fold_measures(f'{brand or ""} {name or ""}').split()))
 
 
 def catalog_name_clash(name, brand, exclude=None):
@@ -32,24 +18,39 @@ def catalog_name_clash(name, brand, exclude=None):
 
     Rejected rows do not clash — a lead who turned one down may file it again —
     while pending rows do, so two typists cannot queue one product twice.
+
+    It asks for the stored ``identity_key``, which is this same folding written down on the
+    row, so an index answers the question instead of walking every row on the desk's behalf.
+    That is what keeps the guard as quick at fifty thousand rows as it is at two hundred,
+    and it is the same column the database now refuses a collision on. The row filed
+    earliest wins the answer, because that is the one shops may already be carrying.
     """
     folded = catalog_identity(brand, name)
     if not folded:
         return None
-    # The scan is narrowed by one shared word rather than by the whole name: an exact-name
-    # lookup would miss "Ndoo 20 Litres" against a stored "Ndoo 20L", which is the drift this
-    # guard exists to catch. The folded comparison below is what decides, so the wider net
-    # costs a scan over a short table on the filing path and never a wrong answer.
-    tidy = ' '.join(str(name).split())
-    anchor = name_anchor(tidy)
-    rows = (
-        MasterProduct.objects.filter(name__icontains=anchor) if anchor
-        else MasterProduct.objects.filter(name__iexact=tidy)
-    )
-    rows = rows.exclude(review_status='rejected')
+    rows = MasterProduct.objects.filter(identity_key=folded).exclude(review_status='rejected')
     if exclude is not None and getattr(exclude, 'pk', None) is not None:
         rows = rows.exclude(pk=exclude.pk)
-    return next((row for row in rows if catalog_identity(row.brand, row.name) == folded), None)
+    return rows.order_by('created_at').first()
+
+
+def identity_conflict_note(name, brand, exclude=None):
+    """The row that holds this product, in the words the desk uses to send somebody back.
+
+    Every filing door asks :func:`catalog_name_clash` before it writes, so arriving here means
+    the collision appeared between the question and the write — two people filing one product
+    a second apart, which is the race the row's own ``identity_key`` constraint exists to stop.
+    The database has refused the second row; the person typing it still has to be told which
+    row they hit, rather than being shown that something went wrong.
+
+    It takes the two words rather than the row: a create that the database refused never became
+    an instance, and the person who typed it is the one still holding a name and a brand.
+    """
+    clash = catalog_name_clash(name, brand, exclude=exclude)
+    if clash is None:
+        return None
+    return (f'"{str(clash).strip()}" was filed as this same product while this row was saving '
+            f'(it is {clash.review_status}). Edit that row instead of adding a second one.')
 
 
 def catalog_family_clash(name, brand, exclude=None):

@@ -1,9 +1,13 @@
 """Report the duplicates already sitting in the shared catalogue.
 
-Read-only on purpose: this runs before any uniqueness rule is added, because a
-``UniqueConstraint`` on live rows that collide aborts ``migrate`` and stops the
-deploy mid-release. The scan answers the question the constraint cannot — which
-rows already clash, and which of them merchants actually carry.
+It was written to run before any uniqueness rule existed — a ``UniqueConstraint`` over live
+rows that already collide fails inside ``migrate`` and stops a deploy halfway — and the rule
+landed once it read clean. It stays for what the rule cannot say out loud: which rows collide
+today (a rejected twin, or anything a restore or a raw write turns up), how loosely the shelf
+words hold, and how much of the tree is empty.
+
+Read-only on purpose, still: the desk that is arguing about a row should not settle it by
+running a command that moves one.
 
 ``barcode`` compares filled codes only. Every seeded row has an empty barcode
 deliberately, and 222 empty boxes are not 222 copies of one product.
@@ -19,9 +23,10 @@ from apps.products.services import catalog_identity
 
 
 def _identity(row):
-    # The curator form and the importer refuse on this same folding, so a row that
-    # scans clean here is a row they will accept.
-    return catalog_identity(row.brand, row.name)
+    # The row's own stored key, because that is what the uniqueness rule enforces — a scan that
+    # recomputed the folding would report a clean table while the rule kept refusing writes.
+    # The fallback covers a row written before the column was backfilled.
+    return row.identity_key or catalog_identity(row.brand, row.name)
 
 
 def _word(text):
@@ -64,6 +69,18 @@ class Command(BaseCommand):
         self.stdout.write('')
         self.stdout.write(self.style.WARNING(
             f'{blanks} rows carry no barcode, so they are never treated as duplicates of each other.'))
+
+        # The one thing that makes this scan lie now that the rule is in the table: a row whose
+        # stored key was written around by an ``update()`` rather than a ``save()``. The rule
+        # reads the key, so a stale one is a product the desk is refused for under another name.
+        stale = [row for row in rows if row.identity_key != catalog_identity(row.brand, row.name)]
+        if stale:
+            self.stdout.write(self.style.ERROR(
+                f'Rows whose stored identity disagrees with their own name: {len(stale)} — the '
+                'uniqueness rule reads the stored key, so it is protecting a spelling nobody can '
+                'see on these. First few: '
+                + ', '.join(f'{str(row.pk)[:8]} {row.brand} {row.name}' for row in stale[:5])))
+
         if not identity_clashes and not barcode_clashes:
             self.stdout.write(self.style.SUCCESS('No duplicates found — a uniqueness rule can go live safely.'))
 

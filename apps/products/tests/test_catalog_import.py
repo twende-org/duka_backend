@@ -123,8 +123,20 @@ class DryRunTests(SheetCommandTests):
             'Bobs 1kg,Bobs,Sugar & Salt,food,,,',
             'Sunco 5L,Sunco,Cooking Oil,food,,,',
         ))
-        self.assertIn('twice in this sheet, first at row 2', report)
+        self.assertIn('the same product as row 2 of this sheet', report)
         self.assertIn('2 to file, 1 refused', report)
+
+    def test_two_spellings_of_one_row_in_a_sheet_are_the_same_row(self):
+        # A price list pasted twice, once as the typist heard it and once as the box says it.
+        # The check is the catalogue's own identity folding, not lowercased text, because the
+        # table now refuses two rows for one product and a sheet that sneaks past this check
+        # would abort the import halfway through with the first half already filed.
+        report, _ = self.run_command(self.sheet(
+            'Sunco 5L,Sunco,Cooking Oil,food,,,',
+            '  SUNCO   5 litres , sunco ,Cooking Oil,food,,,',
+        ))
+        self.assertIn('the same product as row 2 of this sheet', report)
+        self.assertIn('1 to file, 1 refused', report)
 
     def test_a_mistyped_barcode_is_refused_before_it_reaches_a_till(self):
         # 6001234567894 fails the EAN guard digit for that prefix; ...899 passes it.

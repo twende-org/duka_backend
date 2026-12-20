@@ -186,9 +186,12 @@ class TapToAddTests(TestCase):
         self.assertEqual(product.unit, 'pcs')
 
     def test_four_spellings_of_one_unit_stock_as_one_unit(self):
-        for typed in ('Kilo', 'kgs', '5 litre', '5L', 'lita', 'kartoni', 'jofta'):
+        for n, typed in enumerate(('Kilo', 'kgs', '5 litre', '5L', 'lita', 'kartoni', 'jofta'), 1):
             with self.subTest(typed=typed):
-                row = catalog(f'Stock {typed}', attributes={'unit': typed})
+                # Named apart, because "5 litre" and "5L" fold to one catalogue identity and the
+                # table now holds one row per identity. What this checks is the unit the shop's
+                # shelf lands on, which comes from the answer the row carries, not its name.
+                row = catalog(f'Stock {n}', attributes={'unit': typed})
                 product = bulk_tap_to_add_products(
                     self.shop, self.owner, self.branch, [{'master_product': row}],
                 )[0]

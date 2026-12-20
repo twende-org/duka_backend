@@ -33,6 +33,7 @@ import re
 from pathlib import Path
 
 from django.core.management.base import BaseCommand, CommandError
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from apps.core.catalog_policy import (
@@ -44,7 +45,7 @@ from apps.products.services import (
     log_catalog_edit,
 )
 # pyrefly: ignore [missing-import]
-from apps.products.catalog_fields import clean_variant_options, variant_advice
+from apps.products.catalog_fields import catalog_identity, clean_variant_options, variant_advice
 from apps.users.models import User
 
 TRUTHY = {'1', 'true', 'yes', 'y', 'ndiyo', 'imei'}
@@ -199,7 +200,7 @@ class Command(BaseCommand):
                 problems.append((number, cells.get('name', ''), reason))
                 continue
             word = cells['_word']
-            seen_names.setdefault((cells['name'].lower(), cells['brand'].lower()), number)
+            seen_names.setdefault(catalog_identity(cells['brand'], cells['name']), number)
             if cells['barcode']:
                 seen_codes.setdefault(cells['barcode'], number)
             plan.append((number, cells, word))
@@ -234,9 +235,14 @@ class Command(BaseCommand):
             return f'"{word.section.key}" is not one of this account’s verticals'
         cells['_word'] = word
 
-        earlier = seen_names.get((name.lower(), brand.lower()))
+        # The sheet's own repeat check runs on the folded identity, the same rule the catalogue
+        # holds a row by, rather than on the two words lowercased: "Spark 20" above "SPARK 20 "
+        # is one product arriving twice, and the row's uniqueness rule now says so in the
+        # database. Refusing it here keeps that refusal a line of this report instead of an
+        # aborted import with half the sheet filed.
+        earlier = seen_names.get(catalog_identity(brand, name))
         if earlier:
-            return f'twice in this sheet, first at row {earlier}'
+            return f'the same product as row {earlier} of this sheet'
 
         clash = catalog_name_clash(name, brand)
         if clash is not None:
@@ -265,22 +271,34 @@ class Command(BaseCommand):
 
     def _write(self, plan, owner, publisher):
         budget = writes_left_today(owner)
-        written, published, blocked = 0, 0, 0
+        written, published, blocked, clashed = 0, 0, 0, 0
         for number, cells, word in plan:
             if budget == 0:
                 blocked += 1
                 continue
-            row = MasterProduct.objects.create(
-                name=cells['name'], brand=cells['brand'], category_name=word.name,
-                section=word.section, niche=word.section.key, barcode=cells['barcode'],
-                image_url=cells['image_url'], default_warranty=cells['warranty'],
-                requires_imei=cells['requires_imei'].strip().lower() in TRUTHY,
-                size_options=clean_variant_options(cells['sizes']),
-                colour_options=clean_variant_options(cells['colours']),
-                is_active=False, review_status='pending',
-                submitted_by=str(owner.pk), submitted_by_email=owner.email or owner.username,
-                submitted_at=timezone.now(),
-            )
+            try:
+                with transaction.atomic():
+                    row = MasterProduct.objects.create(
+                        name=cells['name'], brand=cells['brand'], category_name=word.name,
+                        section=word.section, niche=word.section.key, barcode=cells['barcode'],
+                        image_url=cells['image_url'], default_warranty=cells['warranty'],
+                        requires_imei=cells['requires_imei'].strip().lower() in TRUTHY,
+                        size_options=clean_variant_options(cells['sizes']),
+                        colour_options=clean_variant_options(cells['colours']),
+                        is_active=False, review_status='pending',
+                        submitted_by=str(owner.pk), submitted_by_email=owner.email or owner.username,
+                        submitted_at=timezone.now(),
+                    )
+            except IntegrityError:
+                # The sheet judged clean a moment ago, so this row collided with one the desk
+                # filed while the import was running. Named and skipped rather than raised: a
+                # traceback stops the run and leaves the person guessing how much of the sheet
+                # landed, and re-running files the rest.
+                self.stdout.write(self.style.ERROR(
+                    f'  row {number}: {cells["name"]} — filed at the desk while this sheet ran, '
+                    'so this copy was skipped. It is already in the catalogue.'))
+                clashed += 1
+                continue
             log_catalog_edit(row, owner, 'created', {}, catalog_snapshot(row))
             written += 1
             if budget > 0:
@@ -296,7 +314,7 @@ class Command(BaseCommand):
                                         'published_by_email', 'published_at', 'updated_at'])
                 log_catalog_edit(row, publisher, 'published', before, catalog_snapshot(row))
                 published += 1
-        self.summary = (written, published, blocked)
+        self.summary = (written, published, blocked, clashed)
 
     # ── talking to the terminal ──────────────────────────────────────────────
 
@@ -313,12 +331,14 @@ class Command(BaseCommand):
             self.stdout.write(self.style.ERROR(f'  …and {len(problems) - MAX_REASONS} more refused row(s)'))
 
         if applied:
-            written, published, blocked = self.summary
+            written, published, blocked, clashed = self.summary
             self.stdout.write(self.style.SUCCESS(
                 f'  filed {written} row(s)'
                 + (f', published {published}' if published else ' (pending a lead)')
                 + (f'; {blocked} skipped once the daily cap of {CURATOR_DAILY_WRITE_CAP} ran out'
-                   if blocked else '')))
+                   if blocked else '')
+                + (f'; {clashed} already filed at the desk while this sheet ran'
+                   if clashed else '')))
             if blocked:
                 self.stdout.write(self.style.WARNING(
                     '  Re-run the sheet tomorrow, or split it: the cap is one person’s typing per day, '

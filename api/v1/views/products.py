@@ -11,7 +11,7 @@ from rest_framework.throttling import ScopedRateThrottle, UserRateThrottle
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Count, F, Q
 from django.db.models.functions import Lower
 from django.utils import timezone
@@ -30,8 +30,9 @@ from apps.products.services import (
     CATALOG_PAYOUT_BUNDLE_ROWS, adjust_inventory, bulk_import_products,
     bulk_tap_to_add_products, bundle_split,
     catalog_barcode_clash, catalog_clash_payload, catalog_name_clash, catalog_variant_payload,
-    came_from_ai, catalog_snapshot, grant_catalog_credit, log_catalog_edit, payout_board,
-    payout_rate, record_ai_drafts, register_serial_items, typed_work, void_catalog_credits,
+    came_from_ai, catalog_snapshot, grant_catalog_credit, identity_conflict_note, log_catalog_edit,
+    payout_board, payout_rate, record_ai_drafts, register_serial_items, typed_work,
+    void_catalog_credits,
 )
 from apps.products.selectors import carried_variants, catalog_facets, search_master_products
 # pyrefly: ignore [missing-import]
@@ -471,6 +472,28 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
             raise PermissionDenied('That vertical is not one you can read.')
         return word.name
 
+    def _save_row(self, serializer, **attrs):
+        """Save a catalogue row, refusing out loud if the database catches a duplicate first.
+
+        The serializer already turned away a row that is already filed, so an ``IntegrityError``
+        here means the collision arrived between that check and this write — the pair a vertical
+        is staffed in filing one product a second apart. The identity constraint exists to let
+        exactly one of those through, and whoever lost has to be handed the row they hit instead
+        of a server error.
+        """
+        try:
+            with transaction.atomic():
+                return serializer.save(**attrs)
+        except IntegrityError:
+            data = serializer.validated_data
+            row = serializer.instance
+            note = identity_conflict_note(
+                data.get('name') or getattr(row, 'name', ''),
+                data.get('brand', getattr(row, 'brand', '')), exclude=row)
+            raise DRFValidationError({'name': note or (
+                'That row collides with one already filed. Refresh the list and edit that row.'
+            )})
+
     def perform_create(self, serializer):
         self._raise_if_capped()
         user = self.request.user
@@ -480,7 +503,8 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
             serializer.validated_data.get('name'),
             declared=bool(first_param(self.request.data, 'viaAi', 'via_ai')),
         )
-        row = serializer.save(
+        row = self._save_row(
+            serializer,
             review_status='pending', is_active=False,
             submitted_by=str(user.pk),
             submitted_by_email=user.email or user.username or '',
@@ -499,7 +523,7 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
     def perform_update(self, serializer):
         self._raise_if_capped()
         before = catalog_snapshot(serializer.instance)
-        row = serializer.save()
+        row = self._save_row(serializer)
         log_catalog_edit(row, self.request.user, 'edited', before, catalog_snapshot(row))
 
     def perform_destroy(self, instance):

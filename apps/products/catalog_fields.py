@@ -580,6 +580,24 @@ def fold_measures(text) -> str:
     return ' '.join(_MEASURE_BEFORE.sub(before, folded).split())
 
 
+def catalog_identity(brand, name) -> str:
+    """Brand and name folded to one spelling: "TECNO  spark 20" meets "Tecno Spark 20".
+
+    This lives beside :func:`fold_measures` rather than in ``services`` because
+    ``MasterProduct`` stores the answer in its own indexed column and a model cannot import
+    the service layer that imports it. The duplicate scan, the curator form and the
+    spreadsheet importer all answer the same question — "is this row already in the
+    catalogue?" — so they share one rule. Two spellings of it is how a row passes one gate
+    and fails the next.
+
+    Two things beyond case and spacing make a row a duplicate rather than a product: the size
+    written more than one way ("Ndoo 20L", "Ndoo lita 20") and the words written in a different
+    order. Both are folded away here, and only here, so the guard cannot decide one way on the
+    typing form and another way on the importer.
+    """
+    return ' '.join(sorted(fold_measures(f'{brand or ""} {name or ""}').split()))
+
+
 def name_anchor(text) -> str:
     """The word a duplicate has to share, for the scan to narrow on before it compares.
 

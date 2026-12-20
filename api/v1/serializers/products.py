@@ -578,10 +578,13 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
     def _reject_duplicate(self, attrs, instance):
         """The same product under another spelling, or a code already on the shelf.
 
-        Rejected in code, not by a unique constraint: the live table has none yet,
-        and adding one before the duplicate scan reads clean aborts ``migrate`` in
-        the middle of a deploy. Rejected rows do not clash — a curator is allowed to
-        re-file something a lead turned down, and pending rows do count, so two
+        The table now refuses a second live row for one product on its own, through the
+        row's ``identity_key``. This is the refusal in front of that one: it can name the row,
+        say what state it stands in, and point a size-bearing filing at the option list it
+        belongs on — none of which a constraint is able to explain.
+
+        Rejected rows do not clash, either here or in the constraint's condition: a curator is
+        allowed to re-file something a lead turned down, while pending rows do count, so two
         people cannot queue the same product twice.
         """
         name = attrs.get('name') or getattr(instance, 'name', '')

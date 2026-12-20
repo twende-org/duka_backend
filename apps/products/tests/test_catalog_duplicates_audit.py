@@ -11,13 +11,13 @@ import io
 from django.core.management import call_command
 from django.test import TestCase
 
-from apps.products.models import MasterProduct, Product
+from apps.products.models import CatalogCategory, CatalogSection, MasterProduct, Product
 from apps.products.tests.helpers import catalog, make_shop
 
 
-def run_scan():
+def run_scan(coverage=False):
     out = io.StringIO()
-    call_command('audit_catalog_duplicates', stdout=out)
+    call_command('audit_catalog_duplicates', *(('--coverage',) if coverage else ()), stdout=out)
     return out.getvalue()
 
 
@@ -63,6 +63,55 @@ class CatalogDuplicateScanTests(TestCase):
         catalog('Spark 20')
         catalog('Spark 20 ')
         before = sorted(MasterProduct.objects.values_list('pk', 'name', 'barcode', 'is_active'))
-        run_scan()
+        run_scan(coverage=True)
         self.assertEqual(
             before, sorted(MasterProduct.objects.values_list('pk', 'name', 'barcode', 'is_active')))
+
+
+class CatalogCoverageTests(TestCase):
+    """The coverage half of the scan, which is what says whether the tree is fillable at all.
+
+    A duplicate report says the catalogue is clean; it cannot say that eleven of twelve
+    verticals are empty, which is the number that decides where the typing team goes next.
+    Sections and most shelf words are seeded by migrations, so these tests own their own names.
+    """
+
+    def setUp(self):
+        self.food = CatalogSection.objects.get(key='food')
+        CatalogCategory.objects.create(
+            section=self.food, name='Audit buckets', name_sw='Vikopo vya ukaguzi')
+
+    def test_a_row_on_a_word_nobody_filed_is_counted_as_stranded(self):
+        catalog('Ndoo 20L', section=self.food, category='Audit nonesuch')
+        self.assertIn('Live rows on a word no lead filed: 1', run_scan(coverage=True))
+
+    def test_the_same_word_in_another_case_is_not_stranded(self):
+        # A lead files "Audit buckets"; a typist's sheet says "AUDIT BUCKETS". Counting that
+        # as drift would send someone hunting a problem that does not exist.
+        catalog('Ndoo 20L', section=self.food, category='AUDIT  BUCKETS')
+        self.assertIn('Live rows on a word no lead filed: 0', run_scan(coverage=True))
+
+    def test_a_word_answered_only_by_its_swahili_name_is_not_stranded(self):
+        catalog('Ndoo 20L', section=self.food, category='Vikopo vya ukaguzi')
+        self.assertIn('Live rows on a word no lead filed: 0', run_scan(coverage=True))
+
+    def test_a_row_no_shop_has_tapped_is_reported(self):
+        catalog('Audit Spark 20', section=self.food, category='Audit buckets')
+        carried = catalog('Audit Galaxy A15', brand='Samsung', section=self.food, category='Audit buckets')
+        shop, _, _ = make_shop('Phone Corner')
+        Product.objects.create(shop=shop, name='Audit Galaxy A15', master_product=carried, is_active=True)
+        self.assertIn('Live rows never tapped into a shop: 1', run_scan(coverage=True))
+
+    def test_a_row_without_a_vertical_is_called_out(self):
+        # Policy reads a row's vertical from its category link, then from ``niche``; a row
+        # with neither belongs to nobody, so it has to be visible in this report.
+        MasterProduct.objects.create(name='Loose cable', brand='', category_name='', niche='')
+        self.assertIn('Rows linked to no vertical: 1', run_scan(coverage=True))
+
+    def test_an_empty_vertical_still_gets_a_line(self):
+        # This is the whole point of the report: a lane with no products must read as empty
+        # here, not vanish and leave the desk believing the catalogue is finished.
+        CatalogSection.objects.create(key='audit-lane', name='Audit lane', name_sw='Ukaguzi')
+        line = [l for l in run_scan(coverage=True).splitlines() if l.strip().startswith('Ukaguzi')]
+        self.assertEqual(len(line), 1)
+        self.assertEqual(line[0].split(), ['Ukaguzi', '0', '0', '0', '0', '0', '0', '0', '0'])

@@ -4,12 +4,15 @@ Phase 1's promise is that the second vertical needs no code change: the picker's
 pills and the curator's dropdown are read from ``CatalogCategory``, and the label a
 merchant sees lives on the row (``name_sw``) rather than in a client-side table. So
 these tests cover the seed itself — it must be re-runnable, must not clobber a word
-a curator listed first, and must be reversible without eating the earlier fill — and
-the label as it leaves the API.
+a curator listed first, and must be reversible without eating the earlier fill — the
+label as it leaves the API, and the doors that create a word in the first place.
 """
 import importlib
+import io
 
 from django.apps import apps as global_apps
+from django.core.exceptions import ValidationError
+from django.core.management import call_command
 from django.test import TestCase
 from rest_framework.test import APIClient
 
@@ -17,6 +20,7 @@ from apps.products.admin import MasterProductAdminForm
 from apps.products.models import CatalogCategory, CatalogSection
 from apps.products.selectors import catalog_facets
 from apps.products.tests.helpers import add_staff, catalog, shop_with_branch
+from apps.products.tests.test_catalog_curation_api import curator
 
 # Module names start with digits, so they cannot be imported by statement.
 words_migration = importlib.import_module(
@@ -141,6 +145,66 @@ class CuratorWordLabelTests(TestCase):
             for value, label in group
         }
         self.assertEqual(options[str(smartphones.pk)], 'Simu Janja (Smartphones)')
+
+
+class WordNamingDoorTests(TestCase):
+    """A shelf word is two names, and the doors have to say so.
+
+    ``name`` is the key a shop's own shelf row is filed under; ``name_sw`` is the pill a
+    merchant reads. Either one alone breaks the interface at scale — an unlabelled word
+    shows English in a Swahili shop, and a word keyed in Swahili files the same shelf
+    twice as soon as someone types its English name. This is the rule a typing team of
+    twenty needs holding once, in code, rather than in a message sent around.
+    """
+
+    def setUp(self):
+        self.food = CatalogSection.objects.get(key='food')
+        self.lead = curator('label-lead', 'food', lead=True)
+        self.client = APIClient()
+        self.client.force_authenticate(self.lead)
+
+    def test_a_word_cannot_be_listed_without_its_swahili_label(self):
+        response = self.client.post('/api/v1/catalog/categories/',
+                                    {'section': 'food', 'name': 'Audit Rice'}, format='json')
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('nameSw', response.data)
+        self.assertFalse(CatalogCategory.objects.filter(name='Audit Rice').exists())
+
+    def test_a_word_genuinely_named_the_same_way_in_both_languages_still_files(self):
+        # The rule is that merchants get a Swahili label, not that it must differ. Refusing a
+        # shared spelling would send a lead to file the word wrong just to get past the door.
+        response = self.client.post('/api/v1/catalog/categories/',
+                                    {'section': 'food', 'name': 'Laptop Bag',
+                                     'nameSw': 'Laptop Bag'}, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(CatalogCategory.objects.get(name='Laptop Bag').name_sw, 'Laptop Bag')
+
+    def test_the_label_cannot_be_wiped_off_a_word_merchants_already_read(self):
+        listed = CatalogCategory.objects.create(section=self.food, name='Audit Beans',
+                                                name_sw='Maharagwe ya ukaguzi')
+        response = self.client.patch(f'/api/v1/catalog/categories/{listed.pk}/',
+                                     {'nameSw': '   '}, format='json')
+        self.assertEqual(response.status_code, 400, response.data)
+        listed.refresh_from_db()
+        self.assertEqual(listed.name_sw, 'Maharagwe ya ukaguzi')
+
+    def test_the_admin_page_refuses_a_word_carrying_only_one_name(self):
+        # The desk is not the only door: this is what the admin form asks before it saves.
+        stray = CatalogCategory(section=self.food, name='Audit Mitindo')
+        with self.assertRaises(ValidationError) as caught:
+            stray.full_clean()
+        self.assertIn('name_sw', caught.exception.message_dict)
+
+    def test_the_report_counts_the_words_that_would_read_as_english(self):
+        CatalogCategory.objects.create(section=self.food, name='Audit Stray')
+        out = io.StringIO()
+        call_command('audit_catalog_duplicates', '--coverage', stdout=out)
+        self.assertIn('Filed words carrying no Swahili label: 1', out.getvalue())
+
+    def test_a_fully_labelled_vertical_reads_zero_not_silence(self):
+        out = io.StringIO()
+        call_command('audit_catalog_duplicates', '--coverage', stdout=out)
+        self.assertIn('Filed words carrying no Swahili label: 0', out.getvalue())
 
 
 class LegacyIdLookupOnCatalogueTablesTests(TestCase):

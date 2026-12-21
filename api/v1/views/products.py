@@ -843,6 +843,14 @@ class CatalogCategoryListView(APIView):
             raise DRFValidationError({'name': f'"{name}" is already listed in {section.name}.'})
         if not request.user.is_superuser and not can_write_section(request.user, section.key):
             raise PermissionDenied('That vertical is not yours to change.')
+        if not name_sw:
+            # Refused at the door rather than tidied later: a word with no label reaches every
+            # merchant's shop as an English pill in a Swahili interface, and the desk cannot
+            # tell them which shelf is the one their staff already filled.
+            raise DRFValidationError({'nameSw': (
+                f'"{name}" needs its Swahili label — that is what merchants read on the shelf. '
+                'The English name stays as the key their own shelf is filed under.'
+            )})
         raw_fields = request.data.get('fields')
         fields = normalize_fields(raw_fields) if raw_fields is not None else []
         _raise_if_too_many_fields(raw_fields, fields)
@@ -879,8 +887,16 @@ class CatalogCategoryDetailView(APIView):
 
         update = []
         if 'nameSw' in request.data or 'name_sw' in request.data:
-            word.name_sw = ' '.join(str(
+            label = ' '.join(str(
                 request.data.get('nameSw', request.data.get('name_sw')) or '').split())[:100]
+            if not label:
+                # The label is the only Swahili a merchant ever sees on this shelf, and the
+                # desk's pill falls back to the English key when it is missing — so blanking it
+                # is a rename nobody notices until the pills disagree across shops.
+                raise DRFValidationError({'nameSw': (
+                    f'"{word.name}" needs its Swahili label. Send the new wording, not a blank.'
+                )})
+            word.name_sw = label
             update.append('name_sw')
         if 'fields' in request.data:
             raw = request.data.get('fields')

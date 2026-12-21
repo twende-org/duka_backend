@@ -1,5 +1,6 @@
 from django.db import models
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db.models import Q
 from django.db.models.functions import Lower
 # pyrefly: ignore [missing-import]
@@ -129,6 +130,23 @@ class CatalogCategory(CoreModel):
         ``Category`` row on a tap, while ``name_sw`` is what their pill shows.
         """
         return f'{self.name_sw} ({self.name})' if self.name_sw else self.name
+
+    def clean(self):
+        """One word, two names: the English key and the Swahili label, never one alone.
+
+        The pair is what makes this table safe to grow by hand, which is the only way it
+        grows. ``name`` is the spelling a shop's own :class:`Category` row is built from when
+        staff tap a catalogue row in, and ``name_sw`` is what the merchant reads on the pill.
+        A word filed without its label is an English shelf standing inside a Swahili shop; a
+        word whose key is itself the Swahili phrase files the same shelf twice. Checked here
+        rather than only at the desk, so the admin page and any later import answer to it too.
+        """
+        super().clean()
+        if not (self.name_sw or '').strip():
+            raise ValidationError({'name_sw': (
+                'Add the Swahili label merchants read on the shelf. The English name stays as '
+                'the key their own shelf is filed under.'
+            )})
 
 
 class MasterProduct(CoreModel):

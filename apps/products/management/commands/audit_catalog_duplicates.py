@@ -157,6 +157,13 @@ class Command(BaseCommand):
         self.stdout.write(self.style.WARNING(
             f'Rows naming a shelf with text alone, no link: {unlinked} — a lead renaming that '
             'word changes the shelf, not these rows, so they keep the old spelling.'))
+        # The other half of the same fear, one level up: a word with no Swahili label reaches a
+        # merchant's shop as an English pill inside a Swahili interface, and the desk's own pill
+        # then disagrees with the shelf the row was filed under.
+        unlabelled = sum(1 for _, _, label in words if not str(label or '').strip())
+        self.stdout.write(self.style.WARNING(
+            f'Filed words carrying no Swahili label: {unlabelled} — merchants read these in '
+            'English, and every vertical filled later inherits the mix.'))
 
     def _report(self, title, groups):
         self.stdout.write('')

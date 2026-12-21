@@ -278,10 +278,14 @@ def carried_variants(shop: Shop, master_ids) -> dict:
     carried: dict = {}
     for master_id, size, colour in Product.objects.filter(
         shop=shop, master_product_id__in=list(master_ids), is_active=True,
-    ).values_list('master_product_id', 'size', 'color'):
+    ).order_by('created_at', 'id').values_list('master_product_id', 'size', 'color'):
         row = carried.setdefault(str(master_id), {'sizes': [], 'colours': []})
         for key, value in (('sizes', size), ('colours', colour)):
             phrase = ' '.join(str(value or '').split())
+            # Ordered on purpose: two lines can fold to one bucket, only the first spelling is kept, and
+            # ``Product`` has no default ordering — SQLite hands rows back in insertion order and
+            # Postgres makes no such promise. A chip whose spelling changes between page loads reads to
+            # a rep as one that was never marked added, so they tap it again against a shelf that holds it.
             if phrase and phrase.lower() not in {held.lower() for held in row[key]}:
                 row[key].append(phrase)
     return carried

@@ -205,6 +205,17 @@ returns them), and answering does not file the size — that is WP7's other half
 
 ## Hazards on the scoreboard (WP7)
 
+- **Proved on the wrong database.** The suite runs on SQLite because it needs no server; production
+  runs Postgres. `0035`'s pre-check picked a line to name with `Min('pk')`, and a shelf's pk is a UUID —
+  SQLite has `min(uuid)`, Postgres does not. So 627 tests passed, CI's own test job passed, and the deploy
+  died at `Applying products.0035`, with the old containers still serving. Running the same suite against
+  a real Postgres turned up two of the same class: `carried_variants` read an unordered table, which made
+  the database — not the merchant — decide which spelling of one size the picker's chip shows, and a test
+  rebuilt the index with `WHERE "is_active" = 1`, a comparison only SQLite understands. Every migration
+  step is now rehearsed on Postgres before it is called done: `initdb` a scratch cluster in `/tmp`, start
+  it on a spare port, point a throwaway settings module at it, then `migrate`, `migrate products 0033`,
+  `migrate products` — apply, reverse, re-apply, on the engine that actually ships. A migration that has
+  only ever met SQLite is untested code.
 - **Two definitions of a row's vertical.** The report groups one way and the desk's queue another is
   how a panel says a lane is empty while a lead's queue holds three of its rows. Both have to read
   `vertical_key()`; the row belonging to no vertical is the case that has to stay visible rather than

@@ -379,13 +379,22 @@ class ShelfLineRuleTests(TestCase):
         # The twin goes first: building the index checks the rows already on the table, and the split
         # is precisely what it refuses — the same reason the migration cannot simply be re-run here.
         if twin is not None:
-            Product.objects.filter(pk=twin.pk).delete()
+            # Retired, not deleted — the instruction the gate itself prints, and the partial index's own
+            # condition is what excludes it, so this proves the exemption and the rebuild at once.
+            Product.objects.filter(pk=twin.pk).update(is_active=False)
         with connection.cursor() as cursor:
             cursor.execute('DROP INDEX IF EXISTS uniq_shelf_line_per_shop_row_and_variant')
+            if connection.vendor == 'postgresql':
+                # Django builds Postgres foreign keys ``DEFERRABLE INITIALLY DEFERRED``, so every write
+                # this transaction made is still waiting for its check at commit, and an index build over
+                # the table is refused until those events run. SQLite has no such statement.
+                cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
             cursor.execute(
                 'CREATE UNIQUE INDEX "uniq_shelf_line_per_shop_row_and_variant" ON "products_product" '
                 '("shop_id", "master_product_id", "size_key", "colour_key") '
-                'WHERE ("is_active" = 1 AND NOT ("master_product_id" IS NULL))')
+                # The bare column, not ``= 1``: SQLite stores a boolean as an integer and Postgres has a
+                # real boolean, so the comparison is the thing that runs on one engine and not the other.
+                'WHERE ("is_active" AND NOT ("master_product_id" IS NULL))')
 
 
 class TwinRefusalDoorTests(TestCase):

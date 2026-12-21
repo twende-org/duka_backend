@@ -19,25 +19,27 @@ names four columns and no product. This prints the pairs instead, so a deploy th
 held with an instruction in it rather than a stack trace.
 """
 from django.db import migrations, models
-from django.db.models import Count, Min, Q
+from django.db.models import Count, Q
 
 
 def assert_no_split_shelves(apps, schema_editor):
     """Stop the migration, out loud, on any shop already holding one bucket twice."""
     Product = apps.get_model('products', 'Product')
+    # Grouped on the ids and named in the same read. ``Min('pk')`` to pick a line to name would be
+    # one aggregate shorter, but a shelf's pk is a UUID and Postgres has no ``min(uuid)`` — the
+    # SQLite the suite runs on does, so that version passes here and aborts the deploy there.
     split = list(Product.objects.filter(
         is_active=True,
     ).exclude(master_product__isnull=True).values(
         'shop', 'master_product', 'size_key', 'colour_key',
-    ).annotate(held=Count('pk'), one=Min('pk')).filter(held__gt=1).order_by('-held'))
+        'shop__name', 'master_product__name',
+    ).annotate(held=Count('pk')).filter(held__gt=1).order_by('-held'))
     if not split:
         return
     # The columns the rule reads are a uuid and a folded key, which is nobody's idea of an
     # instruction. One line is named from the shop and the catalogue row a merchant would say.
-    shelves = {shelf.pk: shelf for shelf in Product.objects.filter(
-        pk__in=[group['one'] for group in split[:5]]).select_related('shop', 'master_product')}
     named = '; '.join(
-        f"{shelves[group['one']].shop.name} holds {shelves[group['one']].master_product.name} "
+        f"{group['shop__name']} holds {group['master_product__name']} "
         f'as "{group["size_key"] or group["colour_key"] or "unnamed"}" on {group["held"]} live lines'
         for group in split[:5])
     raise RuntimeError(

@@ -129,12 +129,31 @@ vanishing from its vertical), and the word count ignoring the link (every filed 
 The report's printed line is asserted equal to the dict the desk will be given, and the query count is
 pinned at four so a thirteenth vertical cannot turn a panel open into a scan per lane.
 
-**Next in WP7.** Step 3 puts those fields on `GET /api/v1/catalog/sections/`, whose per-vertical
-pending count currently costs one query each, and where the desk's work list has to offer a row
-belonging to no vertical instead of dropping it. Step 4 gives a shop's ask a state — open, answered,
-refused — so a curator answering one closes it, a second shop asking the same thing merges into the
-same line, and a refusal travels back to the shop that asked. Step 5 is the screen, which waits until
-the doors behind it are real.
+**Done — the panel is served those numbers (step 3).** `GET /api/v1/catalog/sections/` now answers
+each vertical with `rows`, `tapped`, `shops`, `coded`, `sized`, `wordsFiled`, `wordsUnused` and
+`asksOpen` beside the `live`/`pending`/`canWrite` it already carried, from the same builder the report
+prints. Its per-lane pending query is gone: twelve lanes used to cost 14 round trips, and fifteen cost
+27 — the screen got slower as the taxonomy grew. It is now 8 queries whatever the number of lanes, and
+7 ms warm on the dev file (176 ms on a cold process, which is the app starting rather than the count).
+Those are the figures WP8 is gated on: if a panel is not slow, no index goes in.
+
+The response also carries `unfiled` — the rows no filed vertical can hold, with the lane texts they sit
+on — because a per-vertical table drops them and a curator never learns they exist. Dev holds none, so
+the panel shows nothing for it today; the count exists so the day one appears, it appears on the screen
+rather than only in a report nobody runs. What is still missing is the drill-down: the picker can list
+a stray lane by its text (`?niches=marine`) but not a row whose lane is blank, so the panel can count
+those and not yet open them. That belongs with step 5, when the screen knows what it needs.
+
+What proves it: 611 tests pass, 4 of them on this endpoint — the served figures compared field for
+field against `catalog_coverage()` for every vertical, the query count held flat while three more lanes
+are filed, and the remainder named for both a stray lane text and a row with no lane at all. Three
+mutation checks, each breaking only what it should: putting a query back per lane fails the flat-count
+test alone; dropping the remainder fails the two unfiled tests; overriding one served figure with a
+number the builder did not count fails the field-for-field test alone.
+
+**Next in WP7.** Step 4 gives a shop's ask a state — open, answered, refused — so a curator answering
+one closes it, a second shop asking the same thing merges into the same line, and a refusal travels back
+to the shop that asked. Step 5 is the screen, which waits until the doors behind it are real.
 
 ## Hazards on the scoreboard (WP7)
 
@@ -142,9 +161,9 @@ the doors behind it are real.
   how a panel says a lane is empty while a lead's queue holds three of its rows. Both have to read
   `vertical_key()`; the row belonging to no vertical is the case that has to stay visible rather than
   vanish from a facet list.
-- **A pending count fetched per vertical.** Twelve lanes, thirteen queries, and the desk opens the way
-  the catalogue grows. The collapse to one aggregate is the point of step 3, and it is only provable by
-  pinning the query count.
+- **A pending count fetched per vertical.** Twelve lanes, thirteen queries, and the desk opens slower
+  as the catalogue grows. Step 3 collapsed it and pinned the query count, so the hazard now is a later
+  field added back into the loop — the count test is what catches it, and it has to stay.
 - **An answered ask that rewrites history.** Filling a size onto a row must not edit the shop's ask out
   of existence — the ledger is the only record of why the row says what it says. Answering writes a
   second edit beside it.
@@ -196,6 +215,13 @@ Carried here so it is not lost with the app's own context:
   now keys its error by.
 - The off-catalogue size ask needs a confirmation that the lead was told, and needs to not claim
   the row was changed — an ask changes nothing.
+- The desk's work list has to read the coverage fields the panel is now served (`rows`, `tapped`,
+  `shops`, `coded`, `sized`, `wordsFiled`, `wordsUnused`, `asksOpen`) instead of the two it shows
+  today, and say what a lane's shape problem is: 223 rows with 2 tapped is a filing problem, 0 rows
+  with 12 words filed is a typing problem, and the merchant's own shelf count is what tells them apart.
+- `unfiled` has to appear as its own node rather than being left out of the tree, and until the picker
+  can list a row with no lane, that node can only count them — it has to say so instead of looking
+  like an empty folder.
 
 ## How to re-measure
 

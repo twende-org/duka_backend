@@ -27,10 +27,12 @@ from apps.products.catalog_fields import (
 from apps.products.models import (
     CatalogAiDraft, CatalogCategory, CatalogEdit, CatalogSection, MasterProduct, Product,
 )
-from apps.products.selectors import search_master_products
-from apps.products.tests.helpers import catalog, shop_with_branch
+from apps.products.selectors import catalog_coverage, search_master_products
+from apps.products.tests.helpers import catalog, make_shop, shop_with_branch
 from apps.users.models import User
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 
 
 def person(username, **flags):
@@ -481,6 +483,70 @@ class VocabularyAndWorkListTests(CurationApiTests):
         # The lead reads the pharmacy queue to judge it, but does not type into it.
         self.assertEqual(by_key['health']['canWrite'], False)
         self.assertEqual(by_key['health']['live'], 0)
+
+    def test_the_work_list_carries_the_report_figures_field_for_field(self):
+        # The lead argues with the panel by running the report, so the two have to say the same
+        # numbers about the same rows — including the ones nobody has heard of yet.
+        shop, _, _ = make_shop('Curation Corner')
+        oil = catalog('Cooking oil 5l', brand='Sunco', section=self.food, category='Cooking Oil',
+                      barcode='6001234500011', size_options=[{'value': '5L', 'barcode': ''}])
+        oil.category = self.oil
+        oil.save()
+        catalog('Rice 25kg', brand='Mchele', section=self.food, category='Cooking Oil',
+                review_status='pending', is_active=False)
+        Product.objects.create(shop=shop, name='Cooking oil', master_product=oil, is_active=True)
+        CatalogEdit.objects.create(master_product=oil, action='requested',
+                                   editor_email='rep@duka.test', after={'size': '20L'})
+
+        served = {row['key']: row for row in self.as_lead.get('/api/v1/catalog/sections/').data['sections']}
+        fields = ('rows', 'live', 'pending', 'tapped', 'shops', 'coded', 'sized',
+                  'wordsFiled', 'wordsUnused', 'asksOpen')
+        for line in catalog_coverage():
+            self.assertEqual({key: served[line['key']][key] for key in fields},
+                             {key: line[key] for key in fields}, line['key'])
+        grocery = served['food']
+        self.assertEqual([grocery['rows'], grocery['live'], grocery['pending']], [2, 1, 1])
+        self.assertEqual([grocery['tapped'], grocery['shops'], grocery['coded']], [1, 1, 1])
+        self.assertEqual([grocery['sized'], grocery['asksOpen']], [1, 1])
+        # One of the lane's filed words now has a row linked to it, and the panel says so.
+        filed_words = CatalogCategory.objects.filter(section=self.food, is_active=True).count()
+        self.assertEqual([grocery['wordsFiled'], grocery['wordsUnused']],
+                         [filed_words, filed_words - 1])
+
+    def test_the_work_list_opens_in_one_pass_whatever_the_lanes(self):
+        # The panel used to ask each vertical for its pending count separately, so opening it cost a
+        # round trip per lane and got slower as the taxonomy grew. Counting the queries before and
+        # after widening the tree is the only way to see that regression rather than live with it.
+        with CaptureQueriesContext(connection) as twelve:
+            self.as_lead.get('/api/v1/catalog/sections/')
+        for index in range(3):
+            CatalogSection.objects.create(key=f'extra-lane-{index}', name=f'Extra lane {index}',
+                                          name_sw=f'Lani ya ziada {index}', is_active=True)
+        with CaptureQueriesContext(connection) as fifteen:
+            self.as_lead.get('/api/v1/catalog/sections/')
+        self.assertEqual(len(twelve), len(fifteen),
+                         'the work list costs more queries now that the tree is wider')
+        # And a typist granted one lane is not cheaper in a way that hides the cost from the lead who
+        # opens this screen every morning.
+        with CaptureQueriesContext(connection) as typist:
+            self.client_for(self.gadget_typist).get('/api/v1/catalog/sections/')
+        self.assertEqual(len(typist), len(fifteen))
+
+    def test_a_row_on_a_lane_nobody_filed_is_counted_rather_than_lost(self):
+        # A row whose link is missing and whose lane text names no section fits no line of the list.
+        # Dropping it off the panel is how it stays unreachable: the tree looks finished, and the row
+        # is filed under nothing anybody owns.
+        MasterProduct.objects.create(name='Loose anchor chain', brand='', category_name='Marine',
+                                     niche='marine')
+        unfiled = self.as_lead.get('/api/v1/catalog/sections/').data['unfiled']
+        self.assertEqual([unfiled['rows'], unfiled['live'], unfiled['keys']], [1, 1, ['marine']])
+
+    def test_a_row_with_neither_link_nor_lane_still_has_to_be_counted(self):
+        # The blank is the shape a hand-typed import leaves behind, and it is the row a "the catalogue
+        # is full" reading would miss entirely.
+        MasterProduct.objects.create(name='Nameless stock', brand='', category_name='', niche='')
+        unfiled = self.as_lead.get('/api/v1/catalog/sections/').data['unfiled']
+        self.assertEqual([unfiled['rows'], unfiled['live'], unfiled['keys']], [1, 1, ['']])
 
     def test_a_curator_reads_the_words_but_cannot_add_one(self):
         listed = self.as_typist.get('/api/v1/catalog/categories/', {'section': 'food'})

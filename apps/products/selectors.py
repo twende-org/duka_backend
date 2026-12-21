@@ -313,9 +313,9 @@ def catalog_coverage() -> list:
       lane text lands in that lane's figures, which is what the merchant's picker already shows them
       — the honest change is that the desk now counts rows the old per-link table left out.
 
-    :returns: one dict per active vertical, in panel order, with ``key``, ``name``, ``nameSw``,
-        ``rows``, ``live``, ``pending``, ``tapped``, ``shops``, ``coded``, ``sized``, ``wordsFiled``,
-        ``wordsUnused``, ``asksOpen``
+    :returns: one dict per active vertical, in panel order, with ``id``, ``key``, ``name``,
+        ``nameSw``, ``rows``, ``live``, ``pending``, ``tapped``, ``shops``, ``coded``, ``sized``,
+        ``wordsFiled``, ``wordsUnused``, ``asksOpen``
     """
     # ``distinct`` on every count because a row with two shops' shelves arrives twice through the
     # join, and ``Count`` would report the row as tapped for both.
@@ -357,6 +357,7 @@ def catalog_coverage() -> list:
         stats = rows.get(section.key, {})
         listed = words.get(section.pk, {})
         out.append({
+            'id': str(section.pk),
             'key': section.key, 'name': section.name, 'nameSw': section.name_sw,
             'rows': stats.get('rows', 0), 'live': stats.get('live', 0),
             'pending': stats.get('pending', 0), 'tapped': stats.get('tapped', 0),
@@ -366,3 +367,27 @@ def catalog_coverage() -> list:
             'asksOpen': asks.get(section.key, 0),
         })
     return out
+
+
+def unfiled_rows() -> dict:
+    """How many rows no filed vertical can hold, and how many of them are live.
+
+    ``catalog_coverage`` answers one line per active section, so a row whose link is missing and
+    whose lane text names no section appears in none of them. Dropping those rows off a desk is how
+    they stay unfixed forever: nobody owns the vertical, so nobody's queue shows the row, and the
+    figure a lead sees as "the catalogue is 279 rows" quietly excludes the ones that need a home.
+    This is the line that makes the short total visible on the panel rather than only in a report
+    nobody opens.
+
+    :returns: ``{'rows': n, 'live': m, 'keys': [the lane texts nothing answers to]}``
+    """
+    held = set(CatalogSection.objects.filter(is_active=True).values_list('key', flat=True))
+    stats = MasterProduct.objects.annotate(vertical=vertical_key()).values('vertical').annotate(
+        rows=Count('pk'), live=Count('pk', distinct=True, filter=Q(is_active=True)),
+    ).order_by()
+    stray = [stat for stat in stats if stat['vertical'] not in held]
+    return {
+        'rows': sum(stat['rows'] for stat in stray),
+        'live': sum(stat['live'] for stat in stray),
+        'keys': sorted(stat['vertical'] or '' for stat in stray),
+    }

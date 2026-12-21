@@ -24,7 +24,7 @@ from django.db.models import Count, Q
 from apps.products.models import (
     CatalogCategory, CatalogSection, MasterProduct, MasterProductCode, Product,
 )
-from apps.products.selectors import catalog_coverage
+from apps.products.selectors import catalog_coverage, unfiled_rows
 from apps.products.services import catalog_identity
 from apps.products.catalog_fields import catalog_code_key, variant_key_part
 
@@ -152,7 +152,7 @@ class Command(BaseCommand):
                 stranded += 1
 
         section_keys = {s.pk: s.key for s in CatalogSection.objects.all()}
-        placed = {line['key'] for line in coverage}
+        held = set(CatalogSection.objects.filter(is_active=True).values_list('key', flat=True))
 
         def vertical_of(row):
             return section_keys.get(row.section_id) or row.niche
@@ -175,9 +175,9 @@ class Command(BaseCommand):
         # disagreed would be indistinguishable from a server still running the code before this
         # builder existed.
         sql = (sum(line['coded'] for line in coverage), sum(line['sized'] for line in coverage))
-        scanned = (sum(1 for row in rows if row.barcode.strip() and vertical_of(row) in placed),
+        scanned = (sum(1 for row in rows if row.barcode.strip() and vertical_of(row) in held),
                    sum(1 for row in rows if (row.size_options or row.colour_options)
-                       and vertical_of(row) in placed))
+                       and vertical_of(row) in held))
         if sql == scanned:
             self.stdout.write(self.style.SUCCESS(
                 f'SQL and Python agree on codes and sizes here: {sql[0]} coded '
@@ -193,11 +193,12 @@ class Command(BaseCommand):
         # The old table grouped strictly by the link, so a row sitting on a lane text with no link
         # counted nowhere. Grouping by the lane instead is the point — but the report has to own the
         # rows its per-vertical table still cannot place, or a scan that adds up short reads as clean.
-        unplaced = sum(1 for row in rows if vertical_of(row) not in placed)
-        if unplaced:
+        stray = unfiled_rows()
+        if stray['rows']:
             self.stdout.write(self.style.WARNING(
-                f'Rows no filed vertical can hold: {unplaced} — they sit outside every line of the '
-                'table above, on a lane no active section carries.'))
+                f'Rows no filed vertical can hold: {stray["rows"]} ({stray["live"]} of them live) — '
+                'they sit outside every line of the table above, on a lane no active section carries: '
+                + ', '.join(f'"{key or "(blank)"}"' for key in stray['keys'][:6])))
 
         orphaned = sum(1 for row in rows if row.section_id is None)
         untouched = sum(1 for row in rows if row.is_active and row.pk not in tapped)

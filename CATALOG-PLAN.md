@@ -85,12 +85,13 @@ the rule trusts, so it keeps telling the truth once the rule makes the obvious s
 
 ## Next
 
-**WP6 — fill the eleven empty verticals, starting with Vehicle Parts.** The catalogue's coverage
-scan reports rows per vertical, which filed shelf words no row uses, and how much is never tapped.
-A blank vertical and a full one both answer "how many rows" with a number, so the split is the
-only honest measure. Vehicle Parts first: it is what a merchant in a town along the northern
-corridor asks for and the seeding desk already has the shape for it. This is data work with the
-rules already in place, not new code — which is the point of doing the rules first.
+**WP6 — fill the ten empty verticals, starting with `Gari na Usafiri` (Vehicles & Transport).**
+The catalogue's coverage scan reports rows per vertical, which filed shelf words no row uses, and
+how much is never tapped. A blank vertical and a full one both answer "how many rows" with a
+number, so the split is the only honest measure. That vertical first: its twelve shelf words are
+already filed, and it is what a merchant in a town along the northern corridor asks for. This is
+data work with the rules already in place, not new code, which is the point of doing the rules
+first.
 
 **WP7 — the curator desk's scoreboard and field-shape authoring.** Coverage, gaps and pending
 asks per vertical on one screen, and a curator able to author the shape of a row (which options,
@@ -120,7 +121,20 @@ python manage.py audit_catalog_duplicates            # duplicates by identity an
 python manage.py audit_catalog_duplicates --coverage # plus verticals, words, and shop shelves
 ```
 
-The last run of these figures was on the dev database (2 master-linked shelves, no splits) and on
-production as reported on 2026-12-20 (222 catalogue rows, 2 linked shop products). Both are
-starting numbers, not decisions: re-run them before WP6 is scheduled, and re-run the production
-one immediately before this rule is deployed.
+Readings from the dev database on 2026-12-21, which holds the seeded catalogue rather than
+production's traffic:
+
+- 228 rows. `Elektroniki na Teknolojia` 222, `Chakula na Vyakula` 4 (2 live, 2 pending), the other
+  ten of the twelve verticals zero — every one of them already has its twelve shelf words filed, so
+  they are empty of rows, not of shape.
+- 0 identity clashes, 1 code clash: `6100111222333` printed both on a 25L plastic basin and on an
+  iPhone case size, so one of the two cannot be sold by scan until a lead edits it. 227 rows carry
+  no code at all.
+- 2 rows linked to no vertical, 1 naming a shelf with text instead of a link — the shapes WP4's
+  rule refuses going forward.
+- Shelves holding one bucket twice: 0. Shelves whose key disagrees with their own words: 0. Both
+  print at zero on purpose: a report that disappears when the table is clean cannot be told apart
+  from a server still running the old code.
+
+Production was read on 2026-12-20 (222 rows, 2 linked shop products, 0 duplicates). Re-run both
+before WP6 is scheduled, and re-run the production one immediately before this rule is deployed.

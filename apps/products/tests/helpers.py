@@ -46,3 +46,20 @@ def catalog(name, brand='Tecno', category='Smartphones', **kwargs):
     return MasterProduct.objects.create(
         name=name, brand=brand, category_name=category, **kwargs
     )
+
+
+def asked(row, shop, value, kind='size', user=None):
+    """One shop's ask for a variant the catalogue never filed, filed the way the tap files it.
+
+    Written through ``log_catalog_edit`` rather than ``CatalogEdit.objects.create`` on purpose: the row
+    is open because the writer says so, and a factory that set the state by hand would keep passing on
+    the day a door forgets to — which is exactly how a shop's question ends up invisible to the desk
+    that answers it, shouted again every week and never closed.
+    """
+    from apps.products.catalog_fields import variant_key_part
+    from apps.products.services import log_catalog_edit
+
+    return log_catalog_edit(row, user, action='requested', before={}, after={
+        'shop': str(shop.pk), 'shop_name': shop.name, 'kind': kind, 'value': value,
+        'key': variant_key_part(value),
+    })

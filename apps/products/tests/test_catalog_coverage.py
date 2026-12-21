@@ -16,8 +16,9 @@ from django.core.management import call_command
 from django.test import TestCase
 
 from apps.products.models import CatalogCategory, CatalogEdit, CatalogSection, MasterProduct, Product
-from apps.products.selectors import catalog_coverage
-from apps.products.tests.helpers import catalog, make_shop
+from apps.products.selectors import catalog_asks, catalog_coverage
+from apps.products.services import log_catalog_edit, resolve_catalog_asks
+from apps.products.tests.helpers import asked, catalog, make_shop
 
 FOOD = 'food'
 
@@ -146,14 +147,50 @@ class CoverageShelfTests(TestCase):
         self.assertEqual(MasterProduct.objects.get(pk=row.pk).category_id, word.pk)
 
     def test_an_open_ask_counts_against_the_vertical_it_asks_about(self):
-        CatalogEdit.objects.create(master_product=self.row, action='requested',
-                                   editor_email='rep@duka.test', after={'size': '45L'})
+        shop, _, _ = make_shop('Duka Asker')
+        asked(self.row, shop, '45L')
         self.assertEqual(entry_for()['asksOpen'], 1)
 
+    def test_two_shops_asking_the_same_size_in_two_spellings_are_one_thing_to_file(self):
+        # One row, two shops, "45L" and "lita 45": the panel's number has to be the queue's length, or
+        # a lead opens a lane that says two asks and finds one size to add.
+        shop_a, _, _ = make_shop('Duka Speller A')
+        shop_b, _, _ = make_shop('Duka Speller B')
+        asked(self.row, shop_a, '45L')
+        asked(self.row, shop_b, 'lita 45')
+        self.assertEqual(entry_for()['asksOpen'], 1)
+        lines = [line for line in catalog_asks('open') if line['sectionKey'] == FOOD]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]['shops'], 2)
+
+    def test_two_sizes_asked_for_are_two_things_to_file(self):
+        shop, _, _ = make_shop('Duka Two Sizes')
+        asked(self.row, shop, '45L')
+        asked(self.row, shop, '60L')
+        self.assertEqual(entry_for()['asksOpen'], 2)
+        self.assertEqual(len([line for line in catalog_asks('open')
+                              if line['sectionKey'] == FOOD]), 2)
+
     def test_a_lead_answered_ask_is_no_longer_open(self):
-        # Nothing can say this yet: an ask has no state, which is what WP7 step 4 gives it. The test
-        # is left here so that step cannot land without this figure being looked at.
-        self.skipTest('Asks gain a status in WP7 step 4; until then every request is open.')
+        # The figure the panel shows is the queue a curator still owes, so closing a line has to move
+        # it. Before WP7 step 4 nothing could say this, which is how an ask sat unanswered forever.
+        shop, _, _ = make_shop('Duka Answered')
+        request = asked(self.row, shop, '45L')
+        self.assertEqual(entry_for()['asksOpen'], 1)
+        self.row.size_options = [{'value': '45L', 'barcode': ''}]
+        self.row.save()
+        closed, skipped = resolve_catalog_asks([str(request.pk)], 'answered', None,
+                                               note='Filed as 45L.')
+        self.assertEqual([len(closed), skipped], [1, []])
+        self.assertEqual(entry_for()['asksOpen'], 0)
+        self.assertEqual(CatalogEdit.objects.get(pk=request.pk).status, 'answered')
+
+    def test_a_curator_edit_is_never_counted_as_an_ask(self):
+        # A row filed by hand is not a question. Defaulting the state to open would put every edit in
+        # the queue, and the desk would read a busy typing team as a catalogue full of complaints.
+        log_catalog_edit(self.row, None, action='edited', before={}, after={'name': 'Ndoo'})
+        self.assertEqual(entry_for()['asksOpen'], 0)
+        self.assertEqual(CatalogEdit.objects.get(action='edited').status, '')
 
 
 class CoverageTableTests(TestCase):

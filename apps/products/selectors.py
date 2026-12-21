@@ -4,6 +4,8 @@ from django.db.models.functions import Coalesce, Length, Trim
 # pyrefly: ignore [missing-import]
 from apps.core.search import SearchField, search_queryset
 # pyrefly: ignore [missing-import]
+from apps.products.catalog_fields import variant_key_part
+# pyrefly: ignore [missing-import]
 from apps.products.models import (
     CatalogCategory, CatalogEdit, CatalogSection, MasterProduct, Product,
 )
@@ -345,12 +347,19 @@ def catalog_coverage() -> list:
         unused=Count('pk', distinct=True, filter=Q(master_products__isnull=True)),
     ).order_by()}
 
-    # An ask carries no vertical of its own: it belongs to the row it asks about, so it is placed by
-    # that row's link and lands in the lane the merchant was browsing when they filed it.
-    asks = {stats['vertical']: stats['count'] for stats in CatalogEdit.objects.filter(
-        action='requested',
-    ).annotate(vertical=vertical_key('master_product__')).values('vertical').annotate(
-        count=Count('pk')).order_by()}
+    # An ask is counted as a thing to file, not as a shout: two shops carrying the same unfiled 20L are
+    # one size to add, and a panel that says "4 asks" where the queue holds one line sends a curator to
+    # file 20L four times. Grouped in Python because the value lives inside the edit's JSON snapshot,
+    # and a JSON path aggregate is the kind of SQL that works on one of the two databases this project
+    # runs. The fold is the one the shelf's own keys use, so "20L" and "lita 20" merge here exactly as
+    # they merge on the shelf.
+    asking = {}
+    for vertical, row_id, kind, value in CatalogEdit.objects.filter(
+        action='requested', status='open',
+    ).annotate(vertical=vertical_key('master_product__')).values_list(
+        'vertical', 'master_product_id', 'after__kind', 'after__value'):
+        asking.setdefault(vertical or '', set()).add(
+            (row_id, kind or 'size', variant_key_part(str(value or ''))))
 
     out = []
     for section in CatalogSection.objects.filter(is_active=True).order_by('sort_order', 'name'):
@@ -364,9 +373,69 @@ def catalog_coverage() -> list:
             'shops': stats.get('shops', 0), 'coded': stats.get('coded', 0),
             'sized': stats.get('sized', 0),
             'wordsFiled': listed.get('filed', 0), 'wordsUnused': listed.get('unused', 0),
-            'asksOpen': asks.get(section.key, 0),
+            'asksOpen': len(asking.get(section.key, ())),
         })
     return out
+
+
+def catalog_asks(status='open'):
+    """The shops' size and colour requests, grouped into one line per thing to file.
+
+    A line here is a question a shop already paid for by stocking something the catalogue never
+    offered. Grouping is by the catalogue row, the kind and the folded value, because that is the unit
+    of work: four shops carrying an unfiled 20L bucket is one size to add, and a queue listing four
+    lines makes it look like four decisions. Each line still names every shop, so a lead can see four
+    trades want it rather than one rep asked twice.
+
+    The fold is ``variant_key_part`` — the one the shelf's key columns and the tap use — so the desk
+    cannot offer to file "20L" twice under "lita 20" and "20 Litres".
+
+    :param status: ``open``, ``answered``, ``refused``, or ``None`` to list every state
+    :returns: most-wanted first then oldest, each with ``rowId``, ``rowName``, ``sectionKey``,
+        ``kind``, ``value``, ``shops``, ``shopNames``, ``askIds``, ``askedAt``, ``status``,
+        ``resolvedBy``, ``resolvedAt``, ``note``
+    """
+    wanted = CatalogEdit.objects.filter(action='requested').select_related(
+        'master_product', 'master_product__section')
+    if status:
+        wanted = wanted.filter(status=status)
+
+    groups = {}
+    for ask in wanted.order_by('created_at'):
+        payload = ask.after if isinstance(ask.after, dict) else {}
+        value = str(payload.get('value') or '').strip()
+        kind = str(payload.get('kind') or 'size')
+        if not value:
+            # An ask that never named what it wanted cannot be filed, so every unnamed request against
+            # one row is the same one job — go back to the shops and ask which size. Splitting them
+            # into one line per shout would also make this queue disagree with the panel's count,
+            # which groups these rows the same way.
+            key = f'{kind}:'
+        else:
+            key = f'{kind}:{variant_key_part(value)}'
+        row_id = str(ask.master_product_id)
+        # ``status`` belongs in the grouping key even though a caller usually filters by it already.
+        # Asking is per shop, so a size one shop asked for and a lead refused can be asked again by the
+        # next one: merged, the ledger would show a second request wearing the first's refusal, and the
+        # shop that really was refused would read its own "no" as somebody else's.
+        group = groups.setdefault((row_id, key, ask.status), {
+            'rowId': row_id, 'rowName': str(ask.master_product),
+            'sectionKey': ask.master_product.section.key if ask.master_product.section_id
+            else ask.master_product.niche,
+            'kind': kind, 'value': value, 'askIds': [], 'shopNames': [], 'shops': set(),
+            'askedAt': ask.created_at, 'status': ask.status, 'resolvedBy': ask.resolved_by,
+            'resolvedAt': ask.resolved_at, 'note': ask.resolution_note,
+        })
+        group['askIds'].append(str(ask.pk))
+        group['shops'].add(str(payload.get('shop') or ''))
+        if payload.get('shop_name'):
+            group['shopNames'].append(payload['shop_name'])
+
+    out = []
+    for group in groups.values():
+        group['shops'] = len([shop for shop in group['shops'] if shop]) or 1
+        out.append(group)
+    return sorted(out, key=lambda group: (-group['shops'], group['askedAt']))
 
 
 def unfiled_rows() -> dict:

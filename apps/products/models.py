@@ -379,6 +379,16 @@ class CatalogEdit(CoreModel):
     action = models.CharField(max_length=12, choices=ACTION_CHOICES)
     before = models.JSONField(default=dict, blank=True)
     after = models.JSONField(default=dict, blank=True)
+    # Where a shop's ask stands. These are columns rather than another edit because an ask is the
+    # one entry in this table that expects an answer: ``before``/``after`` are what the rep said,
+    # and overwriting them to record the lead's reply would erase the question a payout, a dispute
+    # and a restore all read. A lead answering a size files it onto the row, which writes its own
+    # ``edited`` edit beside this one, so both halves stay in the ledger and neither rewrites the other.
+    ASK_CHOICES = (('open', 'Open'), ('answered', 'Answered'), ('refused', 'Refused'))
+    status = models.CharField(max_length=10, choices=ASK_CHOICES, default='', blank=True)
+    resolved_by = models.CharField(max_length=255, blank=True, default='')
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    resolution_note = models.TextField(blank=True, default='')
 
     class Meta:
         ordering = ['-created_at']

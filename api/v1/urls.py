@@ -10,6 +10,7 @@ from api.v1.views.products import (
     MasterProductSearchView, MasterProductFacetsView,
     CatalogMasterProductViewSet, CatalogSectionListView,
     CatalogCategoryListView, CatalogCategoryDetailView, CatalogEditListView,
+    CatalogAskListView, CatalogAskResolveView,
     CatalogCreditListView, CatalogMyCreditView, CatalogCreditPayView,
     CatalogAiDraftView,
 )
@@ -242,6 +243,11 @@ urlpatterns = [
     # own act, so the cap, the audit trail and the author-cannot-approve rule still apply.
     path('catalog/ai-draft/', CatalogAiDraftView.as_view(), name='catalog-ai-draft'),
     path('catalog/edits/', CatalogEditListView.as_view(), name='catalog-edits'),
+    # A shop's ask is the one entry in that feed that expects a reply, so the queue and its answers
+    # get their own door: one line per size to file, and a decision that travels back to the shops
+    # which asked rather than sitting unread in a ledger nobody opens.
+    path('catalog/asks/', CatalogAskListView.as_view(), name='catalog-asks'),
+    path('catalog/asks/resolve/', CatalogAskResolveView.as_view(), name='catalog-asks-resolve'),
     # Who filed what and what it is worth: a bundle of rows a lead accepted pays 10,000 TZS,
     # and the rows carry their own value, so the count lives in settings rather than here.
     # Paying is platform money, so the board and the payout door answer to the admin one;

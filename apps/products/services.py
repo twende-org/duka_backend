@@ -281,15 +281,24 @@ def catalog_snapshot(row) -> dict:
     return snap
 
 
-def log_catalog_edit(row, user, action, before, after):
+def log_catalog_edit(row, user, action, before, after, status=None):
     """One attributed row in the catalogue's own trail — written by the server only.
 
     ``ActivityLog`` is browser-posted telemetry, so it could not carry this: the
     person doing the typing would be the one reporting it. The editor is stored as
     id plus email because the trail has to outlive the account, and a lead asking
     "who filed this?" months later still gets an answer.
+
+    ``status`` rides along only for a shop's ask, which is the one entry here that expects a
+    reply; a curator's edit is not a question and stays blank so it cannot crowd the queue. It
+    derives from the action rather than trusting the caller, because an ask filed with no state is
+    invisible to the desk that answers asks: the shop would shout every week and never be answered,
+    which is the failure the column exists to close.
     """
     from .models import CatalogEdit
+
+    if status is None:
+        status = 'open' if action == 'requested' else ''
 
     return CatalogEdit.objects.create(
         master_product=row,
@@ -298,6 +307,7 @@ def log_catalog_edit(row, user, action, before, after):
         action=action,
         before=before or {},
         after=after or {},
+        status=status,
     )
 
 
@@ -990,19 +1000,126 @@ def _report_shop_variant(shop, row, user, request):
     about it without the rep writing a message anyone has to find. ``CatalogEdit`` is already the
     trail a lead reads, so the ask lands there against the family row. One line per shop and
     value, because restocking the same 60L every week would otherwise shout at the lead again.
+
+    Matched on the folded value rather than the typed one, because one size can be typed three ways:
+    a rep restocking "lita 20" under an ask filed for "20L" is asking again, not asking anew, and a
+    queue holding both reads as two sizes to file. ``variant_key_part`` is the same fold the shelf's
+    own key columns use, so the ask, the shelf and the duplicate guard cannot disagree about what one
+    size is.
+
+    :returns: the ask row this tap stands on, or ``None`` when an open ask already said it — a second
+        shout for a question a lead has not answered yet. A resolved ask comes back with its status so
+        the door can tell the rep what happened to it instead of filing the same question again.
     """
     from .models import CatalogEdit
 
     asked = CatalogEdit.objects.filter(
         master_product=row, action='requested',
-        after__shop=str(shop.pk), after__kind=request['kind'], after__value=request['value'],
-    ).exists()
-    if asked:
-        return None
+        after__shop=str(shop.pk), after__kind=request['kind'],
+        after__key=variant_key_part(request['value']),
+    ).order_by('-created_at').first()
+    if asked is not None:
+        # An open ask needs no second copy; an answered or refused one needs no new ask either, but it
+        # does need to come back, because the rep who taps the chip again is the only person who can
+        # be told the platform already answered.
+        return asked if asked.status in ASK_DECISIONS else None
     return log_catalog_edit(row, user, action='requested', before={}, after={
         'shop': str(shop.pk), 'shop_name': shop.name,
         'kind': request['kind'], 'value': request['value'],
+        'key': variant_key_part(request['value']),
     })
+
+
+#: The two ways a shop's question leaves the desk's queue. There is no third: "we'll see" is what
+#: the open state already means, and a state that means nothing is how asks rot.
+ASK_DECISIONS = ('answered', 'refused')
+
+
+def ask_reply(ask, request=None):
+    """What a rep stocking an unfiled chip is owed: did anyone hear, and what did they say?
+
+    The lead's own words come back rather than a paraphrase, because the note is the reason the
+    platform will not file that size — and a rep who is told only "no" restocks it again next week
+    and wonders why nobody answers. A deduped ask (``ask`` is None, because the shop's question is
+    already on a desk) reads the same as a fresh one: "asked last month, still waiting" and "asked
+    just now" are the same answer to the shop, and a fifth state to tell them apart would be a claim
+    the ledger cannot support. The tapped request names the chip in that case.
+    """
+    payload = ask.after if ask is not None and isinstance(ask.after, dict) else (request or {})
+    state = (ask.status or 'open') if ask is not None else 'open'
+    reply = {
+        'kind': payload.get('kind') or (request or {}).get('kind') or 'size',
+        'value': payload.get('value') or (request or {}).get('value') or '',
+        'state': state,
+    }
+    if ask is not None and state in ASK_DECISIONS:
+        reply.update({'note': ask.resolution_note, 'resolvedBy': ask.resolved_by,
+                      'resolvedAt': ask.resolved_at})
+    return reply
+
+
+def resolve_catalog_asks(ask_ids, decision, user, note=''):
+    """Answer or refuse a desk line, leaving the shop's question in its own words.
+
+    The state columns exist so an ask can leave the queue. Before them the only way a request stopped
+    appearing was a curator happening to read the ledger, and a question nobody marks answered is a
+    question every shop asks again next month. Answering is not an edit of the row: the size the lead
+    filed is its own ``edited`` entry, written through the row's own door, and this closes the
+    question beside it. Rewriting the ask into the answer would destroy the only record of what shops
+    actually asked for and in whose spelling — which is the evidence the next filing decision reads.
+
+    A refusal has to carry a reason. A silent no is the failure this whole step exists to close: the
+    rep keeps stocking the size, keeps asking, and cannot learn the platform never will.
+
+    :param ask_ids: the ``askIds`` of one desk line, as ``catalog_asks()`` served it
+    :returns: ``(closed, skipped)`` — the asks this call resolved, and the ids it left alone because
+        somebody answered them first or they are not asks at all
+    """
+    from .models import CatalogEdit
+
+    if decision not in ASK_DECISIONS:
+        raise ValidationError({'decision': 'Say "answered" or "refused".'})
+    note = (note or '').strip()
+    if decision == 'refused' and not note:
+        raise ValidationError({'note': 'A refusal has to say why, or the shop keeps asking.'})
+    wanted = [str(pk) for pk in ask_ids if str(pk)]
+    if not wanted:
+        raise ValidationError({'askIds': 'Name the ask line to close.'})
+
+    asks = list(CatalogEdit.objects.select_related('master_product').filter(
+        pk__in=wanted, action='requested'))
+    skipped = [pk for pk in wanted if pk not in {str(ask.pk) for ask in asks}]
+    if decision == 'answered':
+        # Marking a question answered while the catalogue still has no such size tells every shop that
+        # asked a thing that is not true, and they find out at the till. So the row has to offer the
+        # variant before its asks close — the filing is the answer, this door only records it. An ask
+        # that never named a value has nothing to check and stays closable, or it could never leave
+        # the queue at all.
+        missing = sorted({
+            f'"{(ask.after or {}).get("value")}" on {ask.master_product}' for ask in asks
+            if ask.status == 'open' and (ask.after or {}).get('value')
+            and not offers_variant(ask.master_product, (ask.after or {}).get('value'))
+        })
+        if missing:
+            raise ValidationError({
+                'detail': 'Nothing in the catalogue offers these yet: ' + '; '.join(missing)
+                + '. File the size or colour on the row first, then close the ask.'})
+    who = getattr(user, 'email', '') or getattr(user, 'username', '') or ''
+    stamp = timezone.now()
+    closed = []
+    for ask in asks:
+        if ask.status != 'open':
+            # The desk loaded a minute ago and another lead closed the line since. Overwriting their
+            # answer with a second one would erase who decided what, so this call says it skipped it.
+            skipped.append(str(ask.pk))
+            continue
+        ask.status = decision
+        ask.resolved_by = who
+        ask.resolved_at = stamp
+        ask.resolution_note = note
+        ask.save(update_fields=['status', 'resolved_by', 'resolved_at', 'resolution_note'])
+        closed.append(ask)
+    return closed, skipped
 
 
 def bulk_tap_to_add_products(shop, user, branch, items_payload):
@@ -1038,8 +1155,9 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
         ``quantity`` / ``publish_to_directory`` / ``imei_numbers`` / ``variant``
         (``{'size': '30L', 'colour': ''}`` — the chip the rep tapped)
     :returns: the touched :class:`Product` instances, in payload order, each carrying
-        ``tap_outcome`` (``added``/``restocked``) and ``tap_requested`` (sizes this shop
-        stocks that the catalogue has never filed) so the door can say what a tap did
+        ``tap_outcome`` (``added``/``restocked``) and ``tap_requested`` (the sizes this shop
+        stocks that the catalogue has never filed, each with the state that ask is in) so the
+        door can say what a tap did and what became of the question it raised
     """
     branch = _catalog_branch(shop, branch)
     if branch is None:
@@ -1215,9 +1333,12 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
             product.tap_outcome = 'added' if added else 'restocked'
             # Reported inside the same transaction: a batch that rolls back must not
             # leave a lead holding a size nobody ended up stocking.
-            product.tap_requested = list(chosen['unlisted'])
-            for request in chosen['unlisted']:
-                _report_shop_variant(shop, master, user, request)
+            product.tap_requested = [
+                # The reply carries the ask's state, so a size the platform refused comes back to the
+                # one person who can still act on it: the rep standing at this shelf.
+                ask_reply(_report_shop_variant(shop, master, user, request), request)
+                for request in chosen['unlisted']
+            ]
 
             if quantity:
                 adjust_inventory(

@@ -28,7 +28,8 @@ from apps.products.models import (
     CatalogAiDraft, CatalogCategory, CatalogEdit, CatalogSection, MasterProduct, Product,
 )
 from apps.products.selectors import catalog_coverage, search_master_products
-from apps.products.tests.helpers import catalog, make_shop, shop_with_branch
+from apps.products.services import bulk_tap_to_add_products
+from apps.products.tests.helpers import asked, catalog, make_shop, shop_with_branch
 from apps.users.models import User
 from django.db import connection
 from django.test import TestCase
@@ -495,8 +496,7 @@ class VocabularyAndWorkListTests(CurationApiTests):
         catalog('Rice 25kg', brand='Mchele', section=self.food, category='Cooking Oil',
                 review_status='pending', is_active=False)
         Product.objects.create(shop=shop, name='Cooking oil', master_product=oil, is_active=True)
-        CatalogEdit.objects.create(master_product=oil, action='requested',
-                                   editor_email='rep@duka.test', after={'size': '20L'})
+        asked(oil, shop, '20L')
 
         served = {row['key']: row for row in self.as_lead.get('/api/v1/catalog/sections/').data['sections']}
         fields = ('rows', 'live', 'pending', 'tapped', 'shops', 'coded', 'sized',
@@ -1600,3 +1600,179 @@ class FiledAttributesTests(CurationApiTests):
         refused = self.create(self.as_typist, attributes=['volume', '5L'])
         self.assertEqual(refused.status_code, 400)
         self.assertIn('attributes', refused.data)
+
+
+class CatalogAskStateTests(CurationApiTests):
+    """A shop's ask has a state, so the desk can finish one and the shop can hear about it.
+
+    The queue is grouped by the thing to file rather than by the shout, because four shops carrying
+    the same unfiled 20L is one decision — and a refusal that reaches nobody is worse than never
+    asking, since the rep keeps stocking a size the platform has said it will not file.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.health = CatalogSection.objects.get(key='health')
+        self.health_lead = curator('pharmacy-lead', 'health', lead=True)
+        self.row = catalog('Ndoo litro 20', brand='Dawid', category='Basins', section=self.food,
+                           size_options=[{'value': '20L', 'barcode': ''}])
+        self.duka, self.duka_branch, self.duka_owner = make_shop('Duka la Ndoo')
+        self.rival, _, _ = make_shop('Duka Pili')
+        self.as_health_lead = self.client_for(self.health_lead)
+
+    def resolve(self, client, ask_ids, decision, note=''):
+        return client.post('/api/v1/catalog/asks/resolve/', {
+            'askIds': ask_ids, 'decision': decision, 'note': note}, format='json')
+
+    def test_the_queue_lists_one_line_per_size_to_file_not_per_shout(self):
+        # "60L" from one shop and "lita 60" from another are the same size, spelled twice. Two lines
+        # would send a curator to file 60L twice, which is the mistake the shelf keys already closed.
+        asked(self.row, self.duka, '60L')
+        asked(self.row, self.rival, 'lita 60')
+        response = self.as_lead.get('/api/v1/catalog/asks/')
+        self.assertEqual(response.status_code, 200)
+        lines = [line for line in response.data['asks'] if line['rowId'] == str(self.row.pk)]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual([lines[0]['value'], lines[0]['shops'], len(lines[0]['askIds'])],
+                         ['60L', 2, 2])
+
+    def test_the_panel_and_the_queue_count_the_same_lines(self):
+        asked(self.row, self.duka, '60L')
+        asked(self.row, self.duka, 'lita 90')
+        asked(catalog('Spark 20', brand='Tecno', category='Smartphones', section=self.electronics),
+              self.rival, 'Blue', kind='colour')
+        by_key = {line['key']: line for line in self.as_lead.get(
+            '/api/v1/catalog/sections/').data['sections']}
+        queue = self.as_lead.get('/api/v1/catalog/asks/').data['asks']
+        self.assertEqual([by_key['food']['asksOpen'], by_key['electronics']['asksOpen']], [2, 1])
+        self.assertEqual(len(queue), 3, 'a lead who opens the lane finds a different list than the '
+                                        'number on it promised')
+
+    def test_a_curator_who_is_not_a_lead_cannot_open_the_ask_queue(self):
+        asked(self.row, self.duka, '60L')
+        self.assertEqual(self.client_for(self.typist).get(
+            '/api/v1/catalog/asks/').status_code, 403)
+        self.assertEqual(self.resolve(self.client_for(self.typist), ['x'], 'answered').status_code,
+                         403)
+
+    def test_a_lead_closes_an_ask_only_in_a_vertical_they_lead(self):
+        # Answering is what every asking shop is then told, so it is filing in the lane — and a lead
+        # reads another team's queue to judge it without taking over their answers.
+        other = catalog('Paracetamol 500mg', brand='Samau', category='Tablets', section=self.health)
+        request = asked(other, self.duka, 'Blister of 10')
+        refused = self.resolve(self.as_lead, [str(request.pk)], 'answered', note='Filed.')
+        self.assertEqual(refused.status_code, 403)
+        self.assertEqual(CatalogEdit.objects.get(pk=request.pk).status, 'open')
+        # The pharmacy lead, who does own that lane, closes the same line.
+        other.size_options = [{'value': 'Blister of 10', 'barcode': ''}]
+        other.save()
+        self.assertEqual(self.resolve(self.as_health_lead, [str(request.pk)], 'answered',
+                                      note='Filed as a 10-tablet blister.').status_code, 200)
+
+    def test_answering_closes_the_line_and_keeps_the_shops_own_words(self):
+        # The ask is the only record of what merchants wanted and how they spelled it; the answer is a
+        # state beside it. Overwriting the request with the answer would destroy the evidence the next
+        # filing decision is made from.
+        first = asked(self.row, self.duka, 'lita 60')
+        second = asked(self.row, self.rival, '60L')
+        self.row.size_options = [{'value': '60L', 'barcode': ''}]
+        self.row.save()
+        response = self.resolve(self.as_lead, [str(first.pk), str(second.pk)], 'answered',
+                                note='Filed as 60L on the Ndoo row.')
+        self.assertEqual(response.status_code, 200, response.data)
+        both = list(CatalogEdit.objects.filter(pk__in=[first.pk, second.pk]))
+        self.assertEqual([ask.status for ask in both], ['answered', 'answered'])
+        self.assertEqual({ask.resolved_by for ask in both}, {self.lead.email})
+        self.assertTrue(all(ask.resolved_at for ask in both))
+        # Each shop keeps its own spelling in the ledger: the answer is a state, not a rewrite.
+        self.assertEqual({ask.after['value'] for ask in both}, {'lita 60', '60L'})
+        self.assertEqual(self.as_lead.get('/api/v1/catalog/asks/').data['asks'], [])
+        answered = self.as_lead.get('/api/v1/catalog/asks/?status=answered').data['asks']
+        self.assertEqual(len(answered), 1)
+        self.assertEqual(answered[0]['status'], 'answered')
+        self.assertEqual(answered[0]['note'], 'Filed as 60L on the Ndoo row.')
+
+    def test_answering_a_line_twice_does_not_write_a_second_answer(self):
+        request = asked(self.row, self.duka, '60L')
+        self.row.size_options.append({'value': '60L', 'barcode': ''})
+        self.row.save()
+        self.resolve(self.as_lead, [str(request.pk)], 'answered', note='Filed as 60L.')
+        again = self.resolve(self.as_lead, [str(request.pk)], 'refused', note='We changed our mind.')
+        self.assertEqual(again.status_code, 400, again.data)
+        fresh = CatalogEdit.objects.get(pk=request.pk)
+        self.assertEqual([fresh.status, fresh.resolved_by, fresh.resolution_note],
+                         ['answered', self.lead.email, 'Filed as 60L.'])
+
+    def test_answering_an_ask_the_catalogue_still_does_not_offer_is_refused(self):
+        # Marking a question answered while no row carries the size tells two shops a thing that is not
+        # true, and they find out at the till. The filing is the answer; this door only records it.
+        request = asked(self.row, self.duka, '60L')
+        refused = self.resolve(self.as_lead, [str(request.pk)], 'answered', note='Done.')
+        self.assertEqual(refused.status_code, 400, refused.data)
+        self.assertIn('Nothing in the catalogue offers', str(refused.data))
+        self.assertEqual(CatalogEdit.objects.get(pk=request.pk).status, 'open')
+
+    def test_a_refusal_without_a_reason_is_refused(self):
+        request = asked(self.row, self.duka, '60L')
+        refused = self.resolve(self.as_lead, [str(request.pk)], 'refused')
+        self.assertEqual(refused.status_code, 400, refused.data)
+        self.assertIn('note', refused.data)
+        self.assertEqual(CatalogEdit.objects.get(pk=request.pk).status, 'open')
+
+    def test_a_refusal_travels_back_to_the_shop_that_taps_the_chip_again(self):
+        # The rep restocking the size is the only person left who can be told the platform said no,
+        # and a tap that stays silent reads as "the lead has not got to it yet".
+        request = asked(self.row, self.duka, '60L')
+        note = 'Bulk buckets only reach this town by lorry, so we will not file 60L.'
+        self.resolve(self.as_lead, [str(request.pk)], 'refused', note=note)
+        product = bulk_tap_to_add_products(
+            self.duka, self.duka_owner, self.duka_branch,
+            [{'master_product': self.row, 'variant': {'size': '60L'}, 'quantity': 1}])[0]
+        reply = product.tap_requested[0]
+        self.assertEqual([reply['value'], reply['state']], ['60L', 'refused'])
+        self.assertEqual(reply['note'], note)
+        self.assertEqual(CatalogEdit.objects.filter(action='requested').count(), 1,
+                         'a refused ask must not be re-filed as a fresh shout')
+
+    def test_the_ledger_says_which_ask_is_still_waiting(self):
+        # The queue gives a curator the count, the feed gives them the story, and both read the same
+        # rows: without the state here, an unanswered question and one a colleague closed last week
+        # arrive as the same line and the desk gets worked twice or not at all.
+        request = asked(self.row, self.duka, '60L', user=self.typist)
+        feed = self.as_lead.get('/api/v1/catalog/edits/?days=90').data['edits']
+        entry = next(line for line in feed if line['id'] == str(request.pk))
+        self.assertEqual([entry['status'], entry['resolvedBy'], entry['resolutionNote']],
+                         ['open', '', ''])
+        self.assertFalse(entry['resolvedAt'])
+        self.resolve(self.as_lead, [str(request.pk)], 'refused', note='Only 20L ships by bus.')
+        entry = next(line for line in self.as_lead.get('/api/v1/catalog/edits/?days=90').data['edits']
+                     if line['id'] == str(request.pk))
+        self.assertEqual([entry['status'], entry['resolutionNote'], entry['resolvedBy']],
+                         ['refused', 'Only 20L ships by bus.', self.lead.email])
+        self.assertTrue(entry['resolvedAt'])
+
+    def test_a_second_shop_asking_a_refused_size_stands_on_its_own_line(self):
+        # A refusal belongs to the shop that was told it. Merged with the next shop's identical
+        # request, the desk would read one answered line and never file the size for the shop still
+        # waiting — and the waiting shop would inherit another trade's "no".
+        first = asked(self.row, self.duka, '60L')
+        self.resolve(self.as_lead, [str(first.pk)], 'refused', note='No bulk buckets upcountry.')
+        second = asked(self.row, self.rival, '60L')
+        waiting = self.as_lead.get('/api/v1/catalog/asks/').data['asks']
+        self.assertEqual([line['status'] for line in waiting], ['open'])
+        self.assertEqual(waiting[0]['askIds'], [str(second.pk)])
+        self.assertEqual(waiting[0]['note'], '')
+        every = self.as_lead.get('/api/v1/catalog/asks/?status=all').data['asks']
+        self.assertEqual(sorted(line['status'] for line in every), ['open', 'refused'])
+
+    def test_an_answered_size_stops_the_shop_asking_at_all(self):
+        # Once the row carries the size the chip is listed, so the tap files no ask and needs no
+        # answer: the queue empties from the shop's side as well as the desk's.
+        request = asked(self.row, self.duka, '60L')
+        self.row.size_options = [{'value': '60L', 'barcode': ''}]
+        self.row.save()
+        self.resolve(self.as_lead, [str(request.pk)], 'answered', note='Filed as 60L.')
+        product = bulk_tap_to_add_products(
+            self.duka, self.duka_owner, self.duka_branch,
+            [{'master_product': self.row, 'variant': {'size': '60L'}, 'quantity': 1}])[0]
+        self.assertEqual(product.tap_requested, [])

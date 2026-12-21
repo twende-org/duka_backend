@@ -182,7 +182,8 @@ class ShopOnlySizeTests(TestCase):
         self.assertEqual(product.name, 'Ndoo 60L')
         self.assertEqual(product.size, '60L')
         self.assertEqual(product.tap_outcome, 'added')
-        self.assertEqual(product.tap_requested, [{'kind': 'size', 'value': '60L'}])
+        self.assertEqual(product.tap_requested, [
+            {'kind': 'size', 'value': '60L', 'state': 'open'}])
 
     def test_the_lead_hears_about_it_against_the_row_it_belongs_to(self):
         self.tap('60L')
@@ -196,12 +197,23 @@ class ShopOnlySizeTests(TestCase):
 
     def test_restocking_the_same_size_does_not_shout_at_the_lead_again(self):
         self.tap('60L')
-        self.tap('60L')
+        second = self.tap('60L')
         self.assertEqual(CatalogEdit.objects.filter(action='requested').count(), 1)
+        # Deducing the shout must not deduce the answer: silence at the till reads as "nobody was
+        # told", while the shop's question is in fact sitting open on a lead's desk.
+        self.assertEqual(second.tap_requested, [
+            {'kind': 'size', 'value': '60L', 'state': 'open'}])
 
     def test_a_size_the_row_offers_never_reaches_the_lead(self):
         self.tap('20L')
         self.assertEqual(CatalogEdit.objects.filter(action='requested').count(), 0)
+
+    def test_the_same_size_spelled_two_ways_asks_a_lead_once(self):
+        # The dedupe reads the fold, not the typing. A rep who spelled it "lita 60" the second time is
+        # restocking the same bucket, and a second ask would make one size look like two to file.
+        self.tap('60L')
+        self.tap(' lita 60 ')
+        self.assertEqual(CatalogEdit.objects.filter(action='requested').count(), 1)
 
     def test_an_ask_does_not_eat_a_typists_daily_writes(self):
         # The cap counts the work a curator does to the catalogue. A rep stocking their own
@@ -321,8 +333,11 @@ class VariantDoorTests(TestCase):
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(response.data['summary']['added'], 2)
         self.assertEqual(response.data['summary']['restocked'], 0)
+        # The ask's state travels with it: this line is how a rep learns the lead was told, and the
+        # same line is where a refusal reaches the person standing at the shelf.
         self.assertEqual(response.data['summary']['requested'],
-                         [{'product': 'Ndoo 60L', 'kind': 'size', 'value': '60L'}])
+                         [{'product': 'Ndoo 60L', 'kind': 'size', 'value': '60L',
+                           'state': 'open'}])
         self.assertEqual([product['size'] for product in response.data['products']],
                          ['20L', '60L'])
 

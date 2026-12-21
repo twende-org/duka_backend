@@ -1,4 +1,3 @@
-from collections import Counter
 from datetime import timedelta
 from decimal import Decimal
 
@@ -27,21 +26,24 @@ from api.v1.serializers.products import (
     SerialItemSerializer, SerialBulkAddSerializer,
 )
 from apps.products.services import (
-    CATALOG_PAYOUT_BUNDLE_ROWS, adjust_inventory, bulk_import_products,
+    CATALOG_PAYOUT_BUNDLE_ROWS, adjust_inventory, ask_reply, bulk_import_products,
     bulk_tap_to_add_products, bundle_split,
     catalog_barcode_clash, catalog_clash_payload, catalog_name_clash, catalog_variant_payload,
     came_from_ai, catalog_snapshot, grant_catalog_credit, identity_conflict_note, log_catalog_edit,
-    payout_board, payout_rate, record_ai_drafts, register_serial_items, shelf_twin_note,
-    typed_work, void_catalog_credits,
+    payout_board, payout_rate, record_ai_drafts, register_serial_items, resolve_catalog_asks,
+    shelf_twin_note, typed_work, void_catalog_credits,
 )
-from apps.products.selectors import carried_variants, catalog_facets, search_master_products
+from apps.products.selectors import (
+    carried_variants, catalog_asks, catalog_coverage, catalog_facets, search_master_products,
+    unfiled_rows,
+)
 # pyrefly: ignore [missing-import]
 from apps.core.permissions import IsCatalogCurator, IsCatalogLead, IsPlatformAdmin
 # pyrefly: ignore [missing-import]
 from apps.core.catalog_policy import (
-    CATALOG_UNDO_WINDOW_DAYS, CURATOR_DAILY_WRITE_CAP, can_read_section, can_write_section,
-    curator_section_keys, is_lead, readable_section_keys, seconds_to_daily_reset,
-    writes_left_today,
+    CATALOG_UNDO_WINDOW_DAYS, CURATOR_DAILY_WRITE_CAP, can_read_section, can_retire_row,
+    can_write_section, curator_section_keys, is_lead, readable_section_keys,
+    seconds_to_daily_reset, writes_left_today,
 )
 from apps.shops.models import Branch, Shop
 from apps.users.models import User
@@ -248,8 +250,11 @@ class ProductViewSet(LegacyLookupMixin, ShopScopedQuerysetMixin, viewsets.ModelV
             'summary': {
                 'added': sum(1 for product in products if product.tap_outcome == 'added'),
                 'restocked': sum(1 for product in products if product.tap_outcome == 'restocked'),
+                # Each entry carries the ask's state, and a decided one carries the lead's reason: the
+                # moment a rep taps a size the platform refused is the only moment they are standing in
+                # front of it, and a refusal that arrives nowhere is a refusal nobody hears.
                 'requested': [
-                    {'product': product.name, 'kind': ask['kind'], 'value': ask['value']}
+                    {'product': product.name, **ask}
                     for product in products for ask in product.tap_requested
                 ],
             },
@@ -723,10 +728,18 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
 class CatalogSectionListView(APIView):
     """``GET /api/v1/catalog/sections/`` — the work list the panel opens on.
 
-    Per vertical: how many rows are live, how many wait for a lead, and whether
-    this account may file there. The empty-and-unpublished numbers are the whole
-    point — a vertical with 200 rows and no publishes is a vocabulary problem, not
-    a headcount one, and this is where that becomes visible.
+    Per vertical: how many rows are live, how many wait for a lead, and whether this account may file
+    there. The empty-and-unpublished numbers are the whole point — a vertical with 200 rows and no
+    publishes is a vocabulary problem, not a headcount one, and this is where that becomes visible.
+
+    The figures come from :func:`apps.products.selectors.catalog_coverage`, which
+    ``audit_catalog_duplicates --coverage`` prints, and they arrive as one aggregate rather than a
+    query per vertical: twelve lanes used to cost thirteen round trips, so the panel opened slower as
+    the catalogue grew, which is the wrong direction for a screen meant to be looked at daily.
+
+    ``unfiled`` is the row table's remainder. A row with no link whose lane text names no section fits
+    no line of the list, and a desk that silently omits it shows a curator a tidy tree while the row
+    stays unreachable — so the panel gets the count and the lane texts, and can say the rows exist.
     """
 
     permission_classes = [IsAuthenticated, IsCatalogCurator]
@@ -734,28 +747,14 @@ class CatalogSectionListView(APIView):
     def get(self, request):
         user = request.user
         writable = set(curator_section_keys(user))
-        visible = readable_section_keys(user)
-        rows = (
-            MasterProduct.objects.filter(is_active=True)
-            .values_list('section__key', flat=True)
-        )
-        live_by_key = Counter(key for key in rows if key)
-        out = []
-        for section in CatalogSection.objects.filter(is_active=True).order_by('sort_order', 'name'):
-            if user.is_superuser or section.key in visible:
-                pending = MasterProduct.objects.filter(
-                    Q(section__key=section.key) | Q(section__isnull=True, niche=section.key),
-                    review_status='pending',
-                ).count()
-                out.append({
-                    'key': section.key,
-                    'name': section.name,
-                    'nameSw': section.name_sw,
-                    'live': live_by_key.get(section.key, 0),
-                    'pending': pending,
-                    'canWrite': user.is_superuser or section.key in writable,
-                })
-        return Response({'sections': out})
+        visible = set(readable_section_keys(user))
+        coverage = catalog_coverage()
+        out = [
+            {**line, 'canWrite': user.is_superuser or line['key'] in writable}
+            for line in coverage
+            if user.is_superuser or line['key'] in visible
+        ]
+        return Response({'sections': out, 'unfiled': unfiled_rows()})
 
 
 def _raise_if_too_many_fields(raw, fields):
@@ -1066,8 +1065,83 @@ class CatalogEditListView(APIView):
                 'sectionKey': key,
                 'before': edit.before,
                 'after': edit.after,
+                # Only a shop's ask carries these. Read without them, an unanswered request and one a
+                # lead closed three weeks ago look identical in the same feed, which is how a queue
+                # gets worked twice or not at all.
+                'status': edit.status,
+                'resolvedBy': edit.resolved_by,
+                'resolvedAt': edit.resolved_at,
+                'resolutionNote': edit.resolution_note,
             })
         return Response({'edits': rows})
+
+
+class CatalogAskListView(APIView):
+    """``GET /api/v1/catalog/asks/?status=open&row=`` — the desk's queue of shop requests.
+
+    One line per size or colour to file, not per shop that shouted for it, because the work is one
+    decision: four shops carrying an unfiled 20L bucket need 20L added once. Each line names every
+    shop so a lead can see four trades want it rather than one rep asking twice, and the counts come
+    from ``catalog_asks()`` — the same grouping the coverage panel's ``asksOpen`` reads, so the number
+    on the vertical and the list behind it cannot disagree.
+    """
+
+    permission_classes = [IsAuthenticated, IsCatalogLead]
+
+    def get(self, request):
+        wanted = first_param(request.query_params, 'status', 'state') or 'open'
+        if wanted == 'all':
+            wanted = None
+        elif wanted not in ('open', 'answered', 'refused'):
+            raise DRFValidationError({'status': 'Use open, answered, refused or all.'})
+        row_ref = first_param(request.query_params, 'row', 'masterProductId')
+        keys = set(readable_section_keys(request.user))
+        groups = []
+        for group in catalog_asks(wanted):
+            if not request.user.is_superuser and group['sectionKey'] not in keys:
+                continue
+            if row_ref and group['rowId'] != row_ref:
+                continue
+            groups.append(group)
+        return Response({'asks': groups, 'status': wanted or 'all'})
+
+
+class CatalogAskResolveView(APIView):
+    """``POST /api/v1/catalog/asks/resolve/`` — answer or refuse one desk line.
+
+    The body is the line, not the row: ``{askIds, decision, note}`` as ``catalog_asks()`` served it.
+    A lead closes a question in someone else's vertical only if they lead it — the same rule that lets
+    a lead retire a bad row but not retype a teammate's, because the answer is what every asking shop
+    is then told.
+    """
+
+    permission_classes = [IsAuthenticated, IsCatalogLead]
+
+    def post(self, request):
+        ask_ids = request.data.get('askIds') or request.data.get('ask_ids') or []
+        if not isinstance(ask_ids, (list, tuple)):
+            raise DRFValidationError({'askIds': 'Send the ask line as a list of ids.'})
+        decision = str(request.data.get('decision') or '').strip().lower()
+        asks = CatalogEdit.objects.select_related('master_product').filter(
+            pk__in=[str(pk) for pk in ask_ids], action='requested')
+        blocked = sorted({str(ask.master_product) for ask in asks
+                          if not can_retire_row(request.user, ask.master_product)})
+        if blocked:
+            raise PermissionDenied(
+                'These asks belong to rows in verticals you do not lead: ' + '; '.join(blocked)
+                + '. Ask that team to answer them.')
+        try:
+            closed, skipped = resolve_catalog_asks(
+                ask_ids, decision, request.user, note=request.data.get('note') or '')
+        except ValidationError as e:
+            raise DRFValidationError(
+                getattr(e, 'message_dict', None) or {'detail': list(getattr(e, 'messages', []))})
+        if not closed:
+            raise DRFValidationError({
+                'askIds': 'None of those asks was still open — somebody answered them first, or they '
+                          'are not asks. Reload the queue.'})
+        return Response({'resolved': [ask_reply(ask) for ask in closed], 'skipped': skipped,
+                         'decision': decision})
 
 
 class CatalogCreditListView(APIView):

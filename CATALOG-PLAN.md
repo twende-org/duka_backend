@@ -151,9 +151,57 @@ mutation checks, each breaking only what it should: putting a query back per lan
 test alone; dropping the remainder fails the two unfiled tests; overriding one served figure with a
 number the builder did not count fails the field-for-field test alone.
 
-**Next in WP7.** Step 4 gives a shop's ask a state — open, answered, refused — so a curator answering
-one closes it, a second shop asking the same thing merges into the same line, and a refusal travels back
-to the shop that asked. Step 5 is the screen, which waits until the doors behind it are real.
+**Done — a shop's ask has a state (step 4).** `CatalogEdit` carries `status`, `resolved_by`,
+`resolved_at` and `resolution_note`, and migration `0036` marks every request already in the ledger
+`open` — the column that says so did not exist when they were filed, and reading a blank as closed
+would retire a question no lead ever answered. A curator's edit row stays blank, so the queue holds
+questions and not typing.
+
+Two doors sit on it. `GET /api/v1/catalog/asks/` answers one line per size to file — the row, the kind,
+the value, how many shops want it and which ones, the ask ids behind it, and the state — with
+`?status=open|answered|refused|all` and `?row=`. `POST /api/v1/catalog/asks/resolve/` takes
+`{askIds, decision, note}` and closes the line. Three refusals in it are the whole point: an *answered*
+line whose size the catalogue still does not offer is refused ("File the size on the row first, then
+close the ask"), because marking a question answered tells every shop that asked a thing that is not
+true and they find out at the till; a *refused* line without a reason is refused, because "no" with no
+explanation sends the rep stocking the same size forever; and a lead who does not lead that vertical
+gets 403 — the same rule that lets a lead retire a bad row but not retype a teammate's, since the
+answer is what every asking shop is then told.
+
+The ask keeps its own words. Answering writes a state beside the request rather than over it, so the
+row that asked "lita 60" still reads "lita 60" after the size is filed as 60L — that snapshot is the
+only record of what merchants wanted and how they spelled it, which is what the next filing decision
+is made from. Asking is also deduped on the fold now: the same shop restocking the same bucket spells
+it three ways and files one ask, and once a lead has decided, the shop's next tap files nothing new —
+it returns the decision instead.
+
+Which is where the refusal travels: the tap reply's `summary.requested[]` entries carry `state`, and a
+decided one carries the lead's note, the who and the when. The rep restocking a size the platform said
+no to is the only person left who can be told, and a tap that stays silent reads as "nobody has got to
+it yet". A second shop asking the same thing gets its own line rather than inheriting the first shop's
+"no", which is why the state is part of the grouping key and not just a filter.
+
+`asksOpen` changed meaning, deliberately: it counts lines to file (row + kind + folded value), not
+shouts, so the number printed on a lane is the length of the queue behind it. Two shops wanting the
+same unfiled 20L read as one.
+
+What proves it: 627 tests pass, 16 of them new — the merged spellings, two sizes being two lines, the
+panel and the queue counted from the same partition, the answered line leaving the open list while the
+`refused` list grows, the shop's spelling surviving its own answer, the refusal arriving at the next
+tap, the two unfilled guards, the other-vertical lead, the state showing in the ledger feed. Eight
+mutation checks break exactly one test each: dropping the queue's state from its grouping key, the
+tap's dedupe, the writer's `answered means the row offers it` guard, the refusal's reason, the
+vertical rule, the resolved ask coming back, and the ledger's two decision fields. Two break more, and
+both breakages are the claim: removing the fold from the queue's key fails three tests, all of which
+assert one size is one line; removing the ask's state from the writer fails fourteen, because every
+door in this step reads through it — which is exactly why it belongs to the writer and not to callers.
+The migration applies and reverses on a copy of the dev database: dev's one `requested` row arrives
+`open`, its 108 curator rows stay blank, reversing drops all four columns, and re-applying works. Dev
+itself is still unmigrated, with `0035` unapplied beside it — both land in the same deploy.
+
+**Next in WP7.** Step 5 is the screen, which waits until the doors behind it are real; they now are.
+Its gaps are known: nothing yet lists a shop's own asks and answers back to the shop (only the next tap
+returns them), and answering does not file the size — that is WP7's other half, field-shape authoring.
 
 ## Hazards on the scoreboard (WP7)
 
@@ -165,10 +213,18 @@ to the shop that asked. Step 5 is the screen, which waits until the doors behind
   as the catalogue grows. Step 3 collapsed it and pinned the query count, so the hazard now is a later
   field added back into the loop — the count test is what catches it, and it has to stay.
 - **An answered ask that rewrites history.** Filling a size onto a row must not edit the shop's ask out
-  of existence — the ledger is the only record of why the row says what it says. Answering writes a
-  second edit beside it.
+  of existence — the ledger is the only record of why the row says what it says. Step 4 closes this by
+  writing a state on the ask instead of a new story: `after` keeps the shop's own spelling, and the
+  filing is its own `edited` entry made through the row's door. The hazard left is a future door that
+  "helpfully" overwrites the request payload with the answer.
 - **A refused ask that dies silently.** The rep who asked needs "no", or they keep tapping a size the
-  platform will never file. A refusal that never returns to the shop is worse than no ask feature.
+  platform will never file. The refusal now returns on the next tap of that chip, with the reason — but
+  only on the next tap. A shop that asked and never restocks hears nothing, which is what the desk's
+  own ask list in step 5 has to close.
+- **An ask filed with no state is invisible.** `log_catalog_edit` derives `open` from the action, so a
+  caller cannot file a question that never reaches the queue. The remaining hole is a write that bypasses
+  it — an `update()`, a raw insert, a restore of a deleted row — which lands a blank status the desk
+  reads as "not an ask". `0036`'s backfill is the repair for rows already in that shape.
 - **`wordsUnused` counted as "no row mentions this word".** Rows filed under a word before it was
   renamed would keep the old word looking used. The count is on the link, and the text-only rows are
   reported separately so the disagreement is visible.
@@ -214,7 +270,14 @@ Carried here so it is not lost with the app's own context:
 - The product form has to mark the field a refusal was about (`size` or `color`), which the API
   now keys its error by.
 - The off-catalogue size ask needs a confirmation that the lead was told, and needs to not claim
-  the row was changed — an ask changes nothing.
+  the row was changed — an ask changes nothing. The API now answers each entry in
+  `summary.requested[]` with `state` (`open`, `answered`, `refused`) and, for a decided one, the lead's
+  `note`, `resolvedBy` and `resolvedAt`: "we told a lead" is the open state, and the refusal is the
+  moment to show the reason where the rep is standing.
+- The desk needs the ask queue on screen: `GET /api/v1/catalog/asks/` for the lines, and
+  `POST /api/v1/catalog/asks/resolve/` with `{askIds, decision, note}` to close one. The refusals this
+  door returns are sentences for a human (`Nothing in the catalogue offers "60L" on Ndoo litro 20…`), so
+  the screen has to show them rather than turn them into a generic failure.
 - The desk's work list has to read the coverage fields the panel is now served (`rows`, `tapped`,
   `shops`, `coded`, `sized`, `wordsFiled`, `wordsUnused`, `asksOpen`) instead of the two it shows
   today, and say what a lane's shape problem is: 223 rows with 2 tapped is a filing problem, 0 rows
@@ -250,6 +313,10 @@ testing rather than production's traffic:
 - Shelves holding one bucket twice: 0. Shelves whose key disagrees with their own words: 0. Both
   print at zero on purpose: a report that disappears when the table is clean cannot be told apart
   from a server still running the old code.
+- 109 ledger entries: 54 filings, 52 publishes, 1 edit, 1 retirement, and one shop's ask. That single
+  ask is dev's whole backlog, and `0036` arrives with it marked `open` — 108 curator rows stay blank.
+  Production's backlog is the number still to read, and it is read after the migration, not before:
+  until the column exists there is nothing to count.
 
 Production was read on 2026-12-20 (222 rows, 2 linked shop products, 0 duplicates). Re-run both
 before WP6 is scheduled, and re-run the production one immediately before this rule is deployed.

@@ -93,6 +93,16 @@ already filed, and it is what a merchant in a town along the northern corridor a
 data work with the rules already in place, not new code, which is the point of doing the rules
 first.
 
+Done on 2026-12-21, on the dev database: `catalog_sheets/vehicles.csv` carries 51 rows through
+`import_catalog`, all accepted, filed by a curator and published by a second account. The coverage
+scan's `Gari na Usafiri` line went from no rows to 51 live ones, and its unused words from twelve to
+two — the two left empty are `Magari` and `Lori na Mavazi`, vehicle listings rather than shelf stock.
+A hand test then ran the merchant's own doors: browse the vertical, tap two rows with a size chip,
+tap one chip again and watch it restock one line instead of starting a twin, see the picker mark that
+chip added, sell two, and read six left on that single line. Codes stay blank in the sheet until
+somebody reads them off boxes, and the same sheet has to be run against production once the rule is
+deployed there.
+
 **WP7 — the curator desk's scoreboard and field-shape authoring.** Coverage, gaps and pending
 asks per vertical on one screen, and a curator able to author the shape of a row (which options,
 which codes) rather than only its text. The asks that WP5 started filing are the input.
@@ -121,17 +131,20 @@ python manage.py audit_catalog_duplicates            # duplicates by identity an
 python manage.py audit_catalog_duplicates --coverage # plus verticals, words, and shop shelves
 ```
 
-Readings from the dev database on 2026-12-21, which holds the seeded catalogue rather than
-production's traffic:
+Readings from the dev database on 2026-12-21, which holds the seeded catalogue plus local hand
+testing rather than production's traffic:
 
-- 228 rows. `Elektroniki na Teknolojia` 222, `Chakula na Vyakula` 4 (2 live, 2 pending), the other
-  ten of the twelve verticals zero — every one of them already has its twelve shelf words filed, so
-  they are empty of rows, not of shape.
+- 279 rows. `Elektroniki na Teknolojia` 222, `Gari na Usafiri` 51 (filed the same day, below),
+  `Chakula na Vyakula` 4 (2 live, 2 pending), the other nine verticals zero — every one of them
+  already has its twelve shelf words filed, so they are empty of rows, not of shape.
 - 0 identity clashes, 1 code clash: `6100111222333` printed both on a 25L plastic basin and on an
   iPhone case size, so one of the two cannot be sold by scan until a lead edits it. 227 rows carry
-  no code at all.
-- 2 rows linked to no vertical, 1 naming a shelf with text instead of a link — the shapes WP4's
-  rule refuses going forward.
+  no code at all, including every vehicle row: inventing a code is worse than filing none.
+- 2 rows linked to no vertical, 1 naming a shelf with text instead of a link. Both are dev rows
+  dated 2026-12-16, before the linking rule existed, and nothing writes that shape any more — the
+  importer files a row against a word object, and the curation serializer makes `section` and
+  `category_name` read-only. So the lines are history on this database, and a count to read once on
+  production rather than a repair to script.
 - Shelves holding one bucket twice: 0. Shelves whose key disagrees with their own words: 0. Both
   print at zero on purpose: a report that disappears when the table is clean cannot be told apart
   from a server still running the old code.

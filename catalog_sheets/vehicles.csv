@@ -1,0 +1,52 @@
+name,brand,category,section,barcode,image_url,warranty,requires_imei,sizes,colours
+Tube 275-19,Tyrex,Tires & Wheels,vehicles,,,,,275-19 · 300-18 · 325-19 · 350-19,
+Motorcycle Tyre 275-19,Pirelli,Tires & Wheels,vehicles,,,,,275-19 · 300-17 · 325-19 · 350-19,
+Car Tyre 185/65 R15,Goodyear,Tires & Wheels,vehicles,,,,,185/65 R15 · 195/65 R15 · 205/55 R16 · 215/60 R16,
+Wheel Rim 14 inch,Borbet,Tires & Wheels,vehicles,,,,,,Silver · Black · Gold
+Tyre Repair Rubber Plug,Bike Aid,Tires & Wheels,vehicles,,,,,,Black · Blue
+Valve Stem,Tyrex,Tires & Wheels,vehicles,,,,,Car · Motorcycle · Bicycle,
+Spark Plug,NGK,Vehicle Parts,vehicles,,,,,BPR6ES · BP6HS · CPR8EA-9,
+Air Filter,Masuma,Vehicle Parts,vehicles,,,,,Hiace 2L · Hiace D4D · Vitz · Ipsum,
+Oil Filter,Masuma,Vehicle Parts,vehicles,,,,,Hiace · Prado · Fieldviz · Canter,
+Brake Shoe Set,Ferodo,Vehicle Parts,vehicles,,,,,Hiace · Mazda · Super Custom · Nissan,
+Fan Belt,Mitsuboshi,Vehicle Parts,vehicles,,,,,A-32 · A-34 · A-38 · A-42 · A-46,
+Fan Belt,Gates,Vehicle Parts,vehicles,,,,,A-32 · A-34 · A-38 · A-42,
+Side Mirror,Depo,Vehicle Parts,vehicles,,,,,Left · Right,Black · Chrome
+Fuel Filter,Bosch,Vehicle Parts,vehicles,,,,,1.4 · 2.2 · 2.5 D4D,
+Water Pump,SKF,Vehicle Parts,vehicles,,,,,2L · 2.5 D4D · 3.0,
+Shock Absorber,KYB,Vehicle Parts,vehicles,,,,,Front · Rear,
+Radiator,KPT,Vehicle Parts,vehicles,,,,,Hiace · Noah · Fieldviz · Prado,
+Clutch Kit,Masuma,Vehicle Parts,vehicles,,,,,Hiace · Mazda · Canter,
+Engine Oil 20W-50,Total,Oils & Lubricants,vehicles,,,,,1L · 4L · 20L · 208L,
+Engine Oil 15W-40,Shell,Oils & Lubricants,vehicles,,,,,5L · 20L · 209L,
+Motorcycle Oil 4T 20W-50,Castrol,Oils & Lubricants,vehicles,,,,,0.8L · 1L · 4L,
+Gear Oil EP90,Petronas,Oils & Lubricants,vehicles,,,,,1L · 5L · 20L · 208L,
+Brake Fluid DOT 4,ATE,Oils & Lubricants,vehicles,,,,,250ml · 500ml · 1L · 5L,
+Coolant Concentrate,Febi,Oils & Lubricants,vehicles,,,,,1L · 4L · 20L,Green · Red · Blue
+Grease Multi Purpose,Gulf,Oils & Lubricants,vehicles,,,,,500g · 5kg,
+Car Battery 12V,GS Bata,Car Batteries,vehicles,,,,,45Ah · 60Ah · 75Ah · 100Ah,
+Car Battery 12V,Buma,Car Batteries,vehicles,,,,,45Ah · 60Ah · 85Ah,
+Motorcycle Battery 12V,Chung Yang,Car Batteries,vehicles,,,,,5Ah · 7Ah · 9Ah · 12Ah,
+Spray Paint,Astra,Car Paint,vehicles,,,,,,Black · White · Red · Blue · Green · Silver · Yellow
+Thinner,Astra,Car Paint,vehicles,,,,,1L · 4L · 20L,
+Body Filler Putty,Novol,Car Paint,vehicles,,,,,1kg · 3kg,White · Grey
+Pearl Mixing Clear,Spies Hecker,Car Paint,vehicles,,,,,1L · 4L,
+Rubber Floor Mat,KingLine,Vehicle Accessories,vehicles,,,,,Universal · Hiace · Mazda · Fieldviz,Black · Beige · Grey
+Seat Cover Set,Everest,Vehicle Accessories,vehicles,,,,,5 Seater · 7 Seater · 14 Seater,Black · Beige · Brown
+Steering Wheel Cover,KingLine,Vehicle Accessories,vehicles,,,,,35cm · 38cm,Black · Brown
+Dashboard Phone Holder,Baseus,Vehicle Accessories,vehicles,,,,,,Black
+Mud Flap Set,KingLine,Vehicle Accessories,vehicles,,,,,Hiace · Mazda · Isuzu,Black
+Window Tint Film,Llumar,Vehicle Accessories,vehicles,,,,,40cm x 5m · 152cm x 30m,Smoke · Black · Bronze
+Car Speaker 6.5 inch,Pioneer,Car Audio,vehicles,,,,,4 inch · 6.5 inch · 6x9 inch,
+Subwoofer 12 inch,Boss,Car Audio,vehicles,,,,,10 inch · 12 inch · 15 inch,
+Car Head Unit,Pioneer,Car Audio,vehicles,,,,,Single DIN · Double DIN,
+Car Amplifier 4 Channel,Boss,Car Audio,vehicles,,,,,2 Channel · 4 Channel,
+Motorcycle Helmet,RCB,Motorcycles,vehicles,,,,,S · M · L · XL,Black · White · Red · Blue
+Chain Sprocket Kit,CHOHO,Motorcycles,vehicles,,,,,428H · 420 · 428 · 520,
+Motorcycle Brake Shoe,TVS,Motorcycles,vehicles,,,,,Boxer · Super Series · Ax100,
+Bicycle Tyre 26 inch,Kenda,Bicycles,vehicles,,,,,26 x 1.75 · 26 x 2.125 · 27.5 x 1.95,
+Bicycle Tube,Kenda,Bicycles,vehicles,,,,,26 x 1.75 · 26 x 2.125,
+Bicycle Chain,YBN,Bicycles,vehicles,,,,,116 links · 136 links,Silver · Gold
+Bicycle Saddle,Selle Royal,Bicycles,vehicles,,,,,,Black · Brown · Red
+Salvage Engine 2L,Toyota,Spare Engines,vehicles,,,,,2C · 3Y · 7A · 4A,
+Salvage Engine 2.5 D4D,Toyota,Spare Engines,vehicles,,,,,2KD · 1KD · 2L,

@@ -564,6 +564,24 @@ class Product(CoreModel):
     
     is_active = models.BooleanField(default=True)
 
+    class Meta:
+        # Plain ``Meta``, the way every model here declares its rules: inheriting ``CoreModel.Meta``
+        # would copy ``abstract = True`` onto a real table.
+        constraints = [
+            # One shop, one shelf line per catalogue row and variant. The tap already aims at the
+            # line it should restock, so what this refuses is the case a look-then-write can never
+            # catch: two reps tapping one bucket a second apart, which leaves two rows of stock for
+            # one product and a till counting the same five buckets twice. A retired line sits
+            # outside the rule because re-tapping after a soft delete is meant to start a fresh one,
+            # and a row with no catalogue link sits outside it too, because a merchant typing their
+            # own product has nothing here to be a twin of.
+            models.UniqueConstraint(
+                fields=['shop', 'master_product', 'size_key', 'colour_key'],
+                condition=Q(is_active=True) & ~Q(master_product__isnull=True),
+                name='uniq_shelf_line_per_shop_row_and_variant',
+            ),
+        ]
+
     def save(self, *args, **kwargs):
         # Derived on every write, the way a master row keeps its own identity key fresh: the tap's
         # match and the uniqueness rule read these, so they cannot be allowed to fall behind the

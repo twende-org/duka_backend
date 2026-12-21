@@ -25,7 +25,7 @@ from apps.products.models import (
     CatalogCategory, CatalogSection, MasterProduct, MasterProductCode, Product,
 )
 from apps.products.services import catalog_identity
-from apps.products.catalog_fields import catalog_code_key
+from apps.products.catalog_fields import catalog_code_key, variant_key_part
 
 
 def _identity(row):
@@ -210,32 +210,47 @@ class Command(BaseCommand):
         self._shelves()
 
     def _shelves(self):
-        """What one catalogue row and variant looks like across the shops that carry it.
+        """What one bucket looks like across the shops that carry it.
 
-        A tap that misses the shelf it should restock leaves two rows of stock for one bucket, and
-        the till's count is then wrong in a way nobody can see from either row. The number is read
-        off the folded keys, so "20 Litres" beside "20L" counts as the split it is.
+        A shop holding two live lines for one bucket counts its stock twice, and neither row looks
+        wrong from the other. The uniqueness rule refuses a twin written through ``save()``, and it
+        reads the folded ``size_key``/``colour_key`` to do it — so the twin that can still reach a
+        shop is the one the rule cannot see: a row whose key fell behind its own words, left by an
+        ``update()``, a restore or a raw write. That is why the split below is counted on the words
+        the merchant reads, the same folding the picker's chips show, and why the drifted rows are
+        counted beside them. A scan that read only the keys reports a clean table for the one shop
+        that is double-counting buckets.
         """
-        shelves = Counter(Product.objects.filter(
-            master_product__isnull=False, is_active=True,
-        ).values_list('shop_id', 'master_product_id', 'size_key', 'colour_key'))
-        split = [item for item, held in shelves.items() if held > 1]
-        named = ', '.join(f'{str(master)[:8]} as "{size or colour}"'
-                          for _shop, master, size, colour in split[:5])
+        held, sample, drifted = Counter(), {}, 0
+        for shelf in Product.objects.filter(master_product__isnull=False).only(
+                'shop_id', 'master_product_id', 'name', 'size', 'color', 'size_key', 'colour_key',
+                'is_active').iterator(chunk_size=500):
+            # ``variant_key_part`` rather than the stored column: this is the question a human
+            # asks ("do I hold this bucket twice?"), and the column is the answer the rule enforces.
+            key = (shelf.shop_id, shelf.master_product_id, variant_key_part(shelf.size),
+                   variant_key_part(shelf.color))
+            if (key[2], key[3]) != (shelf.size_key, shelf.colour_key):
+                drifted += 1
+            if not shelf.is_active:
+                continue
+            held[key] += 1
+            sample.setdefault(key, shelf)
+
+        split = [key for key, count in held.items() if count > 1]
+        named = ', '.join(f'"{str(sample[key].name).strip()}" x{held[key]}' for key in split[:5])
         self.stdout.write(self.style.WARNING(
             f'Shelves holding one catalogue row and variant twice: {len(split)} — stock for that '
-            'bucket is counted in two places, and a uniqueness rule on these would refuse one of '
-            f'them{". First few: " + named if named else ""}.'))
-        # The reading above only means something if the keys are real, and an empty key beside a
-        # spelled-out size is the shape of a table nobody backfilled. Cheap to ask in SQL, which
-        # matters because this is the merchants' own product table.
-        unkeyed = Product.objects.filter(
-            master_product__isnull=False,
-        ).exclude(size='').exclude(size__isnull=True).filter(size_key='').count()
+            'bucket is counted in two places, and a till cannot tell which line a sale came off'
+            f'{". First few: " + named if named else ""}.'))
+        # The reason the line above can be non-zero even with the rule in the table. Cheap to ask,
+        # and it matters because this is the merchants' own product table: a number here says the
+        # key drifted from the words, so the tap restocks by luck and the rule protects a spelling
+        # nobody can see on that row.
         self.stdout.write(self.style.WARNING(
-            f'Shelves naming a size with no key written for it: {unkeyed} — the tap matches on the '
-            'key, so these restock by luck. A number here means the column was added and never '
-            'filled, not that the shops are clean.'))
+            f'Shelves whose stored key disagrees with their own words: {drifted} — the rule and the '
+            'tap read the key, so these restock by luck and hide the split above from a scan that '
+            'trusted them. Run the keys backfill to mend them; a number here means something wrote '
+            'around save(), not that the shops are clean.'))
 
     def _report(self, title, groups):
         """``groups`` are ``(label, rows)`` pairs, where the label is a folded code or ``None``.

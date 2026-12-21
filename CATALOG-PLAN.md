@@ -1,0 +1,126 @@
+# Catalogue plan — where the shared product catalogue is going
+
+This is the working plan for the catalogue: what is finished, what is in progress, what is
+next, and what a person has to see to believe each step was done. It exists because the plan
+had otherwise only lived in chat, and chat gets dropped.
+
+Read `audit_catalog_duplicates --coverage` before arguing about any number in here. It is the
+measurement this plan was built from, it is read-only, and it is the only command that says how
+full each vertical is.
+
+## The problem in one paragraph
+
+Merchants stock goods by tapping a row from a shared catalogue instead of typing a product by
+hand, which keeps prices, codes and stock counts comparable across shops and lets a supplier see
+who carries what. The catalogue only works if it is filled and if one product means one row.
+Today a few verticals are full and most are empty, and both the duplicates that already got in
+and the ones a second writer can still create have to be stopped in the table rather than by
+good intentions.
+
+## What is finished
+
+**Rows, verticals and shelf words (WP0–WP4).** Merchants can tap a catalogue row into their shop
+in bulk; every row belongs to a vertical with English and Swahili labels; a shelf word is a real
+row (`CatalogCategory`) with both names required before it can be listed, and a catalogue row is
+linked to its word so renaming the word moves the shelf instead of forking it. A curator's row
+list filters by shelf word and counts each word's rows.
+
+**One product per row (part of WP5).** A row's identity — brand plus name, folded — is a column
+(`identity_key`), and the table refuses two live rows with the same identity while a rejected
+twin sits outside the rule so a curator can keep a refusal without a write failing. Every product
+code a row states, the family's own and each size's and colour's, is claimed in a code index, so
+scanning a box opens one product and a second row is refused with the name of the row that owns
+the code.
+
+**Sizes and colours on the row (part of WP5).** A row can carry size and colour options, each
+with its own code. One tap means one size, so a shop that sells a bucket in 20L and 30L holds two
+shelves instead of one shelf whose price was overwritten twice. A size nobody filed still reaches
+the shelf at once and the lead hears about it exactly once, as an ask against the row it belongs
+to, and an ask does not spend a typist's daily writes.
+
+**A shelf's variant as a key (WP5, committed as `ccd6e75`).** `Product.size_key` and
+`Product.colour_key` hold the folded form of the merchant's own spelling, written by the row's
+`save()` and backfilled by a migration. A tap matches on the columns, so "20L", "20 Litres" and
+"lita 20" restock one shelf instead of starting twins, and a bulk tap stops walking every shelf of
+a family per line.
+
+## In progress — the rest of WP5
+
+One shop, one live line per catalogue row and variant, held by the table
+(`uniq_shelf_line_per_shop_row_and_variant`). The tap aimed at the right line already; aiming is
+not promising, and two reps tapping the same bucket a second apart used to both find nothing and
+both write. The rule covers shelves with no size and no colour too — every chip-less electronics
+row is that shape, and a family carried twice is the same mistake with nothing named. Retired
+lines and a shop's hand-typed rows (no catalogue row behind them) stay outside it, because
+re-tapping after a soft delete is meant to start a fresh shelf and a merchant's own product has
+nothing to be a twin of.
+
+Before the rule, the migration counts any shop already holding one bucket twice and stops, naming
+the shop, the row and the variant. A constraint added over rows that collide fails inside
+`migrate` with the containers half started and the database's own message — four column names and
+no product — so a deploy that has to be held is held with an instruction in it.
+
+Both doors that can hit the rule say it in words. The tap and the shop's product form each answer
+with the line they already hold — `"Ndoo 20L" is already one line on this shelf. Restock that line
+instead of adding a second one, or retire it first` — rather than a 500.
+
+What proves it: 592 tests pass; the migration applies and reverses on a copy of the dev database,
+with the index present after and absent before; a raw insert of a live twin is refused by the
+table and a retired twin is allowed; the gate stops and names the bucket on a table built with the
+index off; and the audit's shelf section counts splits on the words a merchant reads, not the keys
+the rule trusts, so it keeps telling the truth once the rule makes the obvious split impossible.
+
+## Hazards on this step
+
+- **The deploy order matters.** Run `audit_catalog_duplicates --coverage` on production first. If
+  it reports splits, they have to be merged or retired before `migrate`, or the deploy stops.
+  Stopping is the designed behaviour; the message lists the pairs and the command that lists them.
+- **A stale key hides a split.** The rule reads `size_key`/`colour_key`. Anything that wrote
+  around `save()` — an `update()`, a restore, a raw write — can leave a key behind its words, and
+  then the tap restocks by luck and the rule protects a spelling nobody can see. The audit prints
+  that count; the keys backfill (`0034`) mends it.
+- **The rule is only as good as the fold.** `variant_key_part` is the single folding used by the
+  keys, the tap, and the audit's shelf section. A second folding anywhere would let one tool see a
+  twin another tool does not.
+
+## Next
+
+**WP6 — fill the eleven empty verticals, starting with Vehicle Parts.** The catalogue's coverage
+scan reports rows per vertical, which filed shelf words no row uses, and how much is never tapped.
+A blank vertical and a full one both answer "how many rows" with a number, so the split is the
+only honest measure. Vehicle Parts first: it is what a merchant in a town along the northern
+corridor asks for and the seeding desk already has the shape for it. This is data work with the
+rules already in place, not new code — which is the point of doing the rules first.
+
+**WP7 — the curator desk's scoreboard and field-shape authoring.** Coverage, gaps and pending
+asks per vertical on one screen, and a curator able to author the shape of a row (which options,
+which codes) rather than only its text. The asks that WP5 started filing are the input.
+
+**WP8 — indexes and trigram search, only when measured.** No index goes in because it looks
+obvious. The scan says which lookups are being done and how often; if a search is slow it gets an
+index, and nothing before that.
+
+## Frontend backlog
+
+Carried here so it is not lost with the app's own context:
+
+- The picker has to show which chips are already added per row, from `addedSizes` /
+  `addedColours` on the catalogue list, and mark them before a rep taps a second time.
+- A refused tap has to read the refusal in the place the tap happened, not as a toast that
+  disappears; the API answers 400 with the sentence.
+- The product form has to mark the field a refusal was about (`size` or `color`), which the API
+  now keys its error by.
+- The off-catalogue size ask needs a confirmation that the lead was told, and needs to not claim
+  the row was changed — an ask changes nothing.
+
+## How to re-measure
+
+```
+python manage.py audit_catalog_duplicates            # duplicates by identity and by code
+python manage.py audit_catalog_duplicates --coverage # plus verticals, words, and shop shelves
+```
+
+The last run of these figures was on the dev database (2 master-linked shelves, no splits) and on
+production as reported on 2026-12-20 (222 catalogue rows, 2 linked shop products). Both are
+starting numbers, not decisions: re-run them before WP6 is scheduled, and re-run the production
+one immediately before this rule is deployed.

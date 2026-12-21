@@ -257,7 +257,11 @@ class CarriedVariantTests(TestCase):
 
     def test_two_spellings_of_one_size_appear_once(self):
         Product.objects.create(shop=self.shop, master_product=self.row, size='20L')
-        Product.objects.create(shop=self.shop, master_product=self.row, size='20l ')
+        twin = Product.objects.create(shop=self.shop, master_product=self.row)
+        # The second line is written with ``update`` because the shelf rule now refuses two keyed
+        # lines for one bucket, and rows like this are the state that survives it: words the shop
+        # typed with no key beside them. Both spellings still mark one chip.
+        Product.objects.filter(pk=twin.pk).update(size='20l ')
         self.assertEqual(carried_variants(self.shop, [self.row.pk])[str(self.row.pk)]['sizes'],
                          ['20L'])
 

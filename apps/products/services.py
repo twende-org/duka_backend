@@ -954,6 +954,35 @@ def _carried_variant(shop, master, size: str, colour: str):
     return rows.filter(**match).first()
 
 
+def shelf_twin_note(shop, master, size: str = '', colour: str = '', exclude=None):
+    """The line this shop already holds for that bucket, in words the person can act on.
+
+    The database refuses a twin; it cannot say which bucket, or whose line is in the way, and a rep
+    shown ``UNIQUE constraint failed: products_product.shop_id, ...`` learns nothing from it. By the
+    time the refusal arrives the twin is a real row, so name it — that is the difference between
+    somebody tapping the line again and somebody giving up and phoning support. Both doors that can
+    hit the rule come here, so neither can invent its own spelling of the same sentence.
+    """
+    rows = Product.objects.filter(shop=shop, master_product=master, is_active=True)
+    if exclude is not None:
+        rows = rows.exclude(pk=exclude.pk)
+    if size:
+        rows = rows.filter(size_key=variant_key_part(size))
+    if colour:
+        rows = rows.filter(colour_key=variant_key_part(colour))
+    twin = rows.order_by('created_at').first()
+    if twin is None:
+        # A raw write that left its own keys stale is the one way the rule fires with no visible
+        # twin, and silence there would be a worse message than a vague one.
+        return (f'This shop already carries a line for {master.name} in that size or colour. '
+                'Find it and restock it rather than adding a second one.')
+    chip = ' / '.join(value for value in (size, colour) if value)
+    return (f'"{twin.name}" is already one line on this shelf'
+            + (f' ({chip})' if chip else '')
+            + '. Restock that line instead of adding a second one, or retire it first if this '
+              'really is a different product.')
+
+
 def _report_shop_variant(shop, row, user, request):
     """Tell the lead this shop stocks a size or colour the catalogue never filed.
 
@@ -1112,31 +1141,43 @@ def bulk_tap_to_add_products(shop, user, branch, items_payload):
                     shelf_columns['size'] = size
                 if colour:
                     shelf_columns['color'] = colour
-                product = Product.objects.create(
-                    shop=shop,
-                    master_product=master,
-                    category=category,
-                    branch=branch,
-                    name=variant_label(master.name, chosen),
-                    brand=master.brand[:100],
-                    # The code printed on a 30L bucket is the 30L's, so a till scanning it
-                    # finds the shelf it scanned instead of the family it belongs to.
-                    barcode=(shelf_barcode or master.barcode)[:100],
-                    warranty=master.default_warranty[:255],
-                    image_url=master.image_url,
-                    requires_imei=master.requires_imei,
-                    # Specs ride over so the shelf shows what the picker promised, and
-                    # the ones the shop keeps its own columns for (a shoe's size, a
-                    # fabric's colour, a crate's unit) land in those columns too —
-                    # otherwise the POS sells a "Bata ya Kamba" with no size on it and
-                    # a crate of tomatoes by the piece.
-                    attributes=dict(master.attributes or {}),
-                    **shelf_columns,
-                    buying_price=item.get('buying_price') or Decimal('0'),
-                    selling_price=item.get('selling_price') or Decimal('0'),
-                    wholesale_price=item.get('wholesale_price') or Decimal('0'),
-                    publish_to_directory=bool(item.get('publish_to_directory') or False),
-                )
+                try:
+                    # Its own savepoint, because the batch is one transaction and an aborted
+                    # transaction answers no further queries: the sentence below has to read the
+                    # twin the database just pointed at, and the batch still has to roll back whole.
+                    with transaction.atomic():
+                        product = Product.objects.create(
+                            shop=shop,
+                            master_product=master,
+                            category=category,
+                            branch=branch,
+                            name=variant_label(master.name, chosen),
+                            brand=master.brand[:100],
+                            # The code printed on a 30L bucket is the 30L's, so a till scanning it
+                            # finds the shelf it scanned instead of the family it belongs to.
+                            barcode=(shelf_barcode or master.barcode)[:100],
+                            warranty=master.default_warranty[:255],
+                            image_url=master.image_url,
+                            requires_imei=master.requires_imei,
+                            # Specs ride over so the shelf shows what the picker promised, and
+                            # the ones the shop keeps its own columns for (a shoe's size, a
+                            # fabric's colour, a crate's unit) land in those columns too —
+                            # otherwise the POS sells a "Bata ya Kamba" with no size on it and
+                            # a crate of tomatoes by the piece.
+                            attributes=dict(master.attributes or {}),
+                            **shelf_columns,
+                            buying_price=item.get('buying_price') or Decimal('0'),
+                            selling_price=item.get('selling_price') or Decimal('0'),
+                            wholesale_price=item.get('wholesale_price') or Decimal('0'),
+                            publish_to_directory=bool(
+                                item.get('publish_to_directory') or False),
+                        )
+                except IntegrityError:
+                    # The shelf rule caught a twin this tap could not see: it locks the shop, but a
+                    # merchant editing the same bucket on the product form does not. Say which line
+                    # is in the way, and let the batch roll back whole as every other refusal here
+                    # does — a rep told one line failed must not find thirty stocked.
+                    raise ValidationError(shelf_twin_note(shop, master, size, colour))
             else:
                 # Refresh only what the tap actually carried: blank prices are
                 # "leave the merchant's margin alone", not "zero it".

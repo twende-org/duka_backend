@@ -157,8 +157,17 @@ class ProductSerializer(serializers.ModelSerializer):
     class Meta:
         model = Product
         fields = '__all__'
-        read_only_fields = ('id', 'created_at', 'updated_at')
+        # ``sizeKey``/``colourKey`` are what the shelf rule and the tap read; they are derived from
+        # the words on the row by ``Product.save()`` and are read here so a till can be matched,
+        # never typed.
+        read_only_fields = ('id', 'created_at', 'updated_at', 'size_key', 'colour_key')
         extra_kwargs = {'shop': {'required': False}, 'master_product': {'read_only': True}}
+        # ``shopId`` and the generated ``shop`` field both map to ``Product.shop``, which the
+        # shelf-line constraint also names, so DRF's constraint-derived validator asserts here. It
+        # could not have got the rule right anyway: the constraint only covers rows that are live
+        # and linked to a catalogue row, and a plain unique-together check sees neither. The table
+        # refuses the twin and ``ProductViewSet.perform_update`` says which line was in the way.
+        validators = []
 
     def get_category(self, obj):
         return obj.category.name if obj.category else None

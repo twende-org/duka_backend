@@ -31,8 +31,8 @@ from apps.products.services import (
     bulk_tap_to_add_products, bundle_split,
     catalog_barcode_clash, catalog_clash_payload, catalog_name_clash, catalog_variant_payload,
     came_from_ai, catalog_snapshot, grant_catalog_credit, identity_conflict_note, log_catalog_edit,
-    payout_board, payout_rate, record_ai_drafts, register_serial_items, typed_work,
-    void_catalog_credits,
+    payout_board, payout_rate, record_ai_drafts, register_serial_items, shelf_twin_note,
+    typed_work, void_catalog_credits,
 )
 from apps.products.selectors import carried_variants, catalog_facets, search_master_products
 # pyrefly: ignore [missing-import]
@@ -117,7 +117,34 @@ class ProductViewSet(LegacyLookupMixin, ShopScopedQuerysetMixin, viewsets.ModelV
             serializer.validated_data['is_active'] != serializer.instance.is_active
         ):
             assert_shop_access(self.request.user, shop.id, roles=MANAGEMENT_ROLES)
-        serializer.save()
+        try:
+            # A savepoint rather than letting the error reach the transaction: once the database has
+            # refused, the message below still has to read the line it refused to collide with.
+            with transaction.atomic():
+                serializer.save()
+        except IntegrityError:
+            raise DRFValidationError(
+                {self._edited_chip(serializer): self._shelf_refusal(serializer)})
+
+    @staticmethod
+    def _edited_chip(serializer):
+        """Which column to blame, so the form marks the box the merchant actually typed."""
+        return 'color' if 'color' in serializer.validated_data else 'size'
+
+    def _shelf_refusal(self, serializer):
+        """The line this shop already holds, worded for the person whose edit was refused.
+
+        The merchant's own product form is the door that can build a twin without meaning to: retyping
+        a shelf's size as "20 litres" when the shop already carries a "20L" line makes two rows of
+        stock for one bucket, and the till then counts it twice. ``masterProduct`` is read-only on this
+        serializer, so only a row the tap created can collide — and the answer has to name the line to
+        edit instead, not the constraint that fired.
+        """
+        row = serializer.instance
+        data = serializer.validated_data
+        return shelf_twin_note(
+            data.get('shop', row.shop), row.master_product,
+            data.get('size', row.size) or '', data.get('color', row.color) or '', exclude=row)
 
     def perform_destroy(self, instance):
         """Soft-delete: take the product off the shelves, keep the audit trail.

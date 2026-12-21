@@ -150,12 +150,13 @@ class Command(BaseCommand):
             f'Live rows on a word no lead filed: {stranded} — renaming a shelf word would strand them.'))
         # The other half of that sentence, now a row can carry a link: the words a rename still
         # cannot reach. Text is what a merchant's shelf is built from, so an unlinked row keeps
-        # the spelling it was typed with however often the word behind it is retitled.
+        # the spelling it was typed with however often the word behind it is retitled. It prints
+        # at zero, like every other line here: a report that disappears when the table is clean is
+        # indistinguishable from a server still running the code that came before it.
         unlinked = sum(1 for row in rows if row.category_name and not row.category_id)
-        if unlinked:
-            self.stdout.write(self.style.WARNING(
-                f'Rows naming a shelf with text alone, no link: {unlinked} — a lead renaming that '
-                'word changes the shelf, not these rows, so they keep the old spelling.'))
+        self.stdout.write(self.style.WARNING(
+            f'Rows naming a shelf with text alone, no link: {unlinked} — a lead renaming that '
+            'word changes the shelf, not these rows, so they keep the old spelling.'))
 
     def _report(self, title, groups):
         self.stdout.write('')

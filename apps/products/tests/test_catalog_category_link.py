@@ -212,12 +212,13 @@ class AuditLineTests(TestCase):
         call_command('audit_catalog_duplicates', '--coverage', stdout=out)
         self.assertIn('Rows naming a shelf with text alone, no link: 1', out.getvalue())
 
-    def test_a_fully_linked_catalogue_prints_no_such_line(self):
-        # The line is a to-do, not a scoreboard: once the backfill has run over a clean
-        # table, a report that keeps nagging about zero rows teaches the desk to skip it.
+    def test_a_fully_linked_catalogue_reads_zero_rather_than_silence(self):
+        # The line has to survive its own success. A deploy that landed and linked every row
+        # prints the same thing a server still running last week's code prints, and only a
+        # zero says which one it was.
         food = CatalogSection.objects.get(key='food')
         catalog('Sunco 5L', brand='Sunco', category='Cooking Oil', niche='food', section=food)
         relink()
         out = io.StringIO()
         call_command('audit_catalog_duplicates', '--coverage', stdout=out)
-        self.assertNotIn('text alone, no link', out.getvalue())
+        self.assertIn('Rows naming a shelf with text alone, no link: 0', out.getvalue())

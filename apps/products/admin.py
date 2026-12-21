@@ -62,7 +62,8 @@ class MasterProductAdminForm(forms.ModelForm):
     their staff tap a catalogue item in, and ``niche`` is what the picker filters
     on — so free text here multiplies shelves, and a lane that disagrees with the
     section hides a row from the very shops it was typed for. Neither is left
-    editable; both are derived from the category picked.
+    editable: the row is linked to the word picked, and the columns are written from
+    that link every time the row saves.
     """
 
     catalog_category = forms.ChoiceField(
@@ -105,7 +106,7 @@ class MasterProductAdminForm(forms.ModelForm):
             for section in CatalogSection.objects.filter(is_active=True)
             if str(section.pk) in grouped
         ]
-        for field in ('category_name', 'section', 'niche'):
+        for field in ('category', 'category_name', 'section', 'niche'):
             self.fields[field].required = False
             self.fields[field].widget = forms.HiddenInput()
 
@@ -137,6 +138,7 @@ class MasterProductAdminForm(forms.ModelForm):
         if category is None:
             self.add_error('catalog_category', 'That category is no longer listed — pick one from the menu.')
             return cleaned
+        cleaned['category'] = category
         cleaned['category_name'] = category.name
         cleaned['section'] = category.section
         cleaned['niche'] = category.section.key

@@ -156,6 +156,15 @@ class MasterProduct(CoreModel):
     section = models.ForeignKey(
         CatalogSection, on_delete=models.SET_NULL, null=True, blank=True, related_name='products',
     )
+    # The shelf word this row was filed under, as a link instead of the copy in
+    # ``category_name``. Text is what a rename leaves stranded: a lead retitles a word and
+    # every row typed under the old one keeps the old spelling, so the same product ends up on
+    # two pills in every merchant's shop. ``save()`` copies the word onto the three columns
+    # today's readers already look at, so the link becomes the source without moving any of them.
+    category = models.ForeignKey(
+        CatalogCategory, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='master_products',
+    )
     barcode = models.CharField(max_length=100, blank=True, db_index=True)
     # TextField, matching Product.image_url: the Firestore-era rows this mirrors
     # held base64 data URLs, which URLField would reject on write.
@@ -222,6 +231,16 @@ class MasterProduct(CoreModel):
         # Derived on every write, so the column cannot fall behind the name it folds: the
         # guard, the audit scan and the database rule all read this one value.
         self.identity_key = catalog_identity(self.brand, self.name)
+        # A row follows its word. These three columns are what tap-to-add, the picker's
+        # filters and the shop's own ``Category`` row are built from, and they used to be
+        # typed by hand — which is how one product came to hold two shelves. Written from the
+        # link whenever there is one, so a lead's rename reaches the row on its next save and
+        # an unlinked row keeps behaving exactly as it did before the link existed.
+        if self.category_id:
+            word = self.category
+            self.category_name = word.name
+            self.section_id = word.section_id
+            self.niche = word.section.key
         super().save(*args, **kwargs)
 
     def __str__(self):

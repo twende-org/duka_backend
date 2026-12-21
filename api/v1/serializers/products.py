@@ -373,6 +373,22 @@ class MasterProductSerializer(serializers.ModelSerializer):
 MAX_ATTR_KEYS = 24
 
 
+class _WordPickField(serializers.UUIDField):
+    """A shelf word sent as its id, and read back as its id.
+
+    The write side is a plain uuid so ``validate()`` stays the one place that explains
+    a bad pick — a word that was retired, or one belonging to a vertical this curator
+    does not hold — instead of DRF's generic "object does not exist". The read side has
+    to unwrap the row the model now hands back, or the field would serialise to the
+    word's name and a client round-tripping the object it fetched would file garbage.
+    """
+
+    def to_representation(self, value):
+        if isinstance(value, CatalogCategory):
+            value = value.pk
+        return str(value) if value else None
+
+
 class MasterProductCuratorSerializer(serializers.ModelSerializer):
     """A catalogue row as the curation tab reads and files it.
 
@@ -389,10 +405,10 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
     otherwise the person typing 150 products a day also decides they are true.
     """
 
-    category = serializers.UUIDField(required=False, allow_null=True)
-    # The word's own id, so the edit dialog can preselect it: ``category`` above is
-    # write-only in practice (the model has no such attribute, so it reads back
-    # null), and a form that cannot show the current pick looks like data loss.
+    category = _WordPickField(required=False, allow_null=True)
+    # The word's own id, so the edit dialog can preselect it: a row filed before the link
+    # existed has no ``category`` to read, and a form that cannot show the current pick looks
+    # like data loss. ``categoryId`` resolves that from the word's spelling either way.
     categoryId = serializers.SerializerMethodField()
     categoryName = serializers.CharField(source='category_name', read_only=True)
     categorySw = serializers.SerializerMethodField()
@@ -448,20 +464,30 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
         whole list is a hundred-odd rows that the section dropdown loads anyway.
         """
         if getattr(self, '_word_index', None) is None:
-            by_section, by_key = {}, {}
+            by_section, by_key, by_pk = {}, {}, {}
             rows = CatalogCategory.objects.filter(is_active=True).values(
                 'pk', 'name', 'name_sw', 'section_id', 'section__key')
             for row in rows:
                 name = row['name'].strip().lower()
                 by_section[(row['section_id'], name)] = row
                 by_key.setdefault((row['section__key'], name), row)
-            self._word_index = (by_section, by_key)
+                by_pk[row['pk']] = row
+            self._word_index = (by_section, by_key, by_pk)
         return self._word_index
 
     def _listed(self, obj):
+        """The word a row belongs to, read from its link and falling back to its text.
+
+        The link is the answer a rename cannot break: a lead who retitles "Sugar & Salt"
+        to "Munyu na Sukari" leaves every row filed under it holding the old spelling
+        until that row is next saved, so text alone would drop the shelf out of the edit
+        dialog. Rows typed before the link existed still resolve the old way.
+        """
+        by_section, by_key, by_pk = self._words()
+        if obj.category_id and obj.category_id in by_pk:
+            return by_pk[obj.category_id]
         if not obj.category_name:
             return None
-        by_section, by_key = self._words()
         name = obj.category_name.strip().lower()
         if obj.section_id:
             return by_section.get((obj.section_id, name)) or by_key.get((obj.niche, name))
@@ -547,9 +573,10 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
                     'category': f'"{listed.name}" belongs to "{listed.section.name}", '
                                 'which is not one of your verticals.',
                 })
-            attrs['category_name'] = listed.name
-            attrs['section'] = listed.section
-            attrs['niche'] = listed.section.key
+            # Not the three columns the desk used to write by hand: the row's own ``save()``
+            # copies the word's spelling, vertical and key onto them. One place states it, so no
+            # door can leave a text copy that disagrees with the word it points at.
+            attrs['category'] = listed
         # Only an answer the caller actually sent gets shaped. A PATCH that renames a row
         # without resending its details would otherwise hand back an empty dict and wipe the
         # shelf's own answers — the one edit a typist makes most often.

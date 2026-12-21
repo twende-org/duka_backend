@@ -278,9 +278,13 @@ class Command(BaseCommand):
                 continue
             try:
                 with transaction.atomic():
+                    # Linked, not copied: the row's ``save()`` writes the word's spelling, its
+                    # vertical and that vertical's key from this one link, so a two-hundred-row
+                    # sheet cannot file a row whose shelf text disagrees with the word it was
+                    # checked against.
                     row = MasterProduct.objects.create(
-                        name=cells['name'], brand=cells['brand'], category_name=word.name,
-                        section=word.section, niche=word.section.key, barcode=cells['barcode'],
+                        name=cells['name'], brand=cells['brand'], category=word,
+                        barcode=cells['barcode'],
                         image_url=cells['image_url'], default_warranty=cells['warranty'],
                         requires_imei=cells['requires_imei'].strip().lower() in TRUTHY,
                         size_options=clean_variant_options(cells['sizes']),

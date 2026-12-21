@@ -24,6 +24,7 @@ from django.db.models import Count, Q
 from apps.products.models import (
     CatalogCategory, CatalogSection, MasterProduct, MasterProductCode, Product,
 )
+from apps.products.selectors import catalog_coverage
 from apps.products.services import catalog_identity
 from apps.products.catalog_fields import catalog_code_key, variant_key_part
 
@@ -120,58 +121,92 @@ class Command(BaseCommand):
 
         A blank vertical and a full one both answer "how many rows" with a number; only the
         per-section split says whether a food merchant opening today would see anything.
+
+        The counts come from :func:`apps.products.selectors.catalog_coverage`, which the curator
+        desk calls too: this report is the one a lead quotes when they disagree with a panel, so a
+        second implementation of the same figures is how an argument ends with nobody trusting either.
+        What stays here is what needs every row in Python — the shelf-word drift below, which asks a
+        question no SQL fold can answer, and the code index's ownership.
         """
+        coverage = catalog_coverage()
+        # Whether the per-vertical table accounts for the whole catalogue is a fact about the table,
+        # not about the rows: a row on a lane no filed section answers to appears nowhere above, and a
+        # scan that adds up short has to say so instead of looking clean.
+        filed = sum(line['rows'] for line in coverage)
         words = list(CatalogCategory.objects.filter(is_active=True).values_list(
             'section_id', 'name', 'name_sw'))
-        by_section, vocab = {}, {}
+        by_section = {}
         for section_id, name, name_sw in words:
             by_section.setdefault(section_id, set()).add(_word(name))
             by_section[section_id].add(_word(name_sw))
-            vocab.setdefault(section_id, []).append(_word(name))
 
         # A row is "tapped" when a live shop shelf points at it; that is the only number
         # that says whether merchants use the catalogue or still type products by hand.
         tapped = set(Product.objects.filter(is_active=True).values_list('master_product_id', flat=True))
 
-        stats = {}
         stranded = 0
-        used = {}
         for row in rows:
-            key = row.section_id
-            bucket = stats.setdefault(key, {'rows': 0, 'live': 0, 'pending': 0, 'tapped': 0,
-                                           'coded': 0, 'sized': 0})
-            bucket['rows'] += 1
-            bucket['live'] += 1 if row.is_active else 0
-            bucket['pending'] += 1 if row.review_status == 'pending' else 0
-            bucket['tapped'] += 1 if row.pk in tapped else 0
-            bucket['coded'] += 1 if row.barcode.strip() else 0
-            bucket['sized'] += 1 if (row.size_options or row.colour_options) else 0
             word = _word(row.category_name)
-            used.setdefault(key, set()).add(word)
-            known = by_section.get(key, set())
+            known = by_section.get(row.section_id, set())
             if row.is_active and known and word not in known:
                 stranded += 1
 
-        sections = {s.pk: s for s in CatalogSection.objects.filter(is_active=True)}
+        section_keys = {s.pk: s.key for s in CatalogSection.objects.all()}
+        placed = {line['key'] for line in coverage}
+
+        def vertical_of(row):
+            return section_keys.get(row.section_id) or row.niche
+
         self.stdout.write('')
         self.stdout.write(self.style.MIGRATE_HEADING('Coverage by vertical'))
         self.stdout.write(
             f"  {'vertical':<16}{'rows':>6}{'live':>6}{'pend':>6}{'tapped':>8}{'coded':>7}{'sized':>7}{'words':>7}{'unused':>8}")
-        for pk in sorted(sections, key=lambda k: -stats.get(k, {'rows': 0})['rows']):
-            s = sections[pk]
-            bucket = stats.get(pk, {'rows': 0, 'live': 0, 'pending': 0, 'tapped': 0, 'coded': 0, 'sized': 0})
-            listed = vocab.get(pk, [])
-            unused = len([w for w in listed if w not in used.get(pk, set())])
+        for line in sorted(coverage, key=lambda entry: -entry['rows']):
             self.stdout.write(
-                f"  {(s.name_sw or s.name)[:15]:<16}{bucket['rows']:>6}{bucket['live']:>6}"
-                f"{bucket['pending']:>6}{bucket['tapped']:>8}{bucket['coded']:>7}{bucket['sized']:>7}"
-                f"{len(listed):>7}{unused:>8}")
+                f"  {(line['nameSw'] or line['name'])[:15]:<16}{line['rows']:>6}{line['live']:>6}"
+                f"{line['pending']:>6}{line['tapped']:>8}{line['coded']:>7}{line['sized']:>7}"
+                f"{line['wordsFiled']:>7}{line['wordsUnused']:>8}")
+
+        # The two figures whose SQL recipe is not literally the question the Python scan asks: an
+        # option list is stored as ``[]`` rather than null, and a blank barcode can be a space. The
+        # tests pin that reading on the local file, but the server running the desk is Postgres, and
+        # the answer that matters is the one that database gives. So the scan re-asks those two the
+        # slow way and prints the comparison either way — a line that only appeared when the two
+        # disagreed would be indistinguishable from a server still running the code before this
+        # builder existed.
+        sql = (sum(line['coded'] for line in coverage), sum(line['sized'] for line in coverage))
+        scanned = (sum(1 for row in rows if row.barcode.strip() and vertical_of(row) in placed),
+                   sum(1 for row in rows if (row.size_options or row.colour_options)
+                       and vertical_of(row) in placed))
+        if sql == scanned:
+            self.stdout.write(self.style.SUCCESS(
+                f'SQL and Python agree on codes and sizes here: {sql[0]} coded '
+                f'{"row" if sql[0] == 1 else "rows"}, {sql[1]} carrying options. The desk is served '
+                'the SQL figures.'))
+        else:
+            self.stdout.write(self.style.ERROR(
+                f'This database disagrees with itself: the SQL figures say {sql[0]} coded and '
+                f'{sql[1]} sized, walking the rows says {scanned[0]} and {scanned[1]}. The desk is '
+                'served the SQL numbers, so they cannot be trusted here until the two agree — an '
+                'empty option list or a spaced barcode is being read differently than it is stored.'))
+
+        # The old table grouped strictly by the link, so a row sitting on a lane text with no link
+        # counted nowhere. Grouping by the lane instead is the point — but the report has to own the
+        # rows its per-vertical table still cannot place, or a scan that adds up short reads as clean.
+        unplaced = sum(1 for row in rows if vertical_of(row) not in placed)
+        if unplaced:
+            self.stdout.write(self.style.WARNING(
+                f'Rows no filed vertical can hold: {unplaced} — they sit outside every line of the '
+                'table above, on a lane no active section carries.'))
 
         orphaned = sum(1 for row in rows if row.section_id is None)
         untouched = sum(1 for row in rows if row.is_active and row.pk not in tapped)
         self.stdout.write('')
         self.stdout.write(self.style.WARNING(
             f'Rows linked to no vertical: {orphaned} — no curator owns them and no shop filter shows them.'))
+        self.stdout.write(self.style.WARNING(
+            f'Rows counted in the table above: {filed} of {len(rows)} — the difference is rows on a '
+            'lane no filed section answers to, which the desk cannot show as work for anybody.'))
         self.stdout.write(self.style.WARNING(
             f'Live rows never tapped into a shop: {untouched} — merchants still type these by hand.'))
         self.stdout.write(self.style.WARNING(

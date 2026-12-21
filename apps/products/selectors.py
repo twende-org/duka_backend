@@ -1,10 +1,12 @@
-from django.db.models import BooleanField, Count, Exists, Min, OuterRef, QuerySet, Sum, Value
-from django.db.models.functions import Coalesce
+from django.db.models import BooleanField, Count, Exists, Min, OuterRef, Q, QuerySet, Sum, Value
+from django.db.models.functions import Coalesce, Length, Trim
 
 # pyrefly: ignore [missing-import]
 from apps.core.search import SearchField, search_queryset
 # pyrefly: ignore [missing-import]
-from apps.products.models import CatalogCategory, CatalogSection, MasterProduct, Product
+from apps.products.models import (
+    CatalogCategory, CatalogEdit, CatalogSection, MasterProduct, Product,
+)
 # pyrefly: ignore [missing-import]
 from apps.shops.models import Shop
 
@@ -281,3 +283,86 @@ def carried_variants(shop: Shop, master_ids) -> dict:
             if phrase and phrase.lower() not in {held.lower() for held in row[key]}:
                 row[key].append(phrase)
     return carried
+
+
+# What counts as one vertical, for every number ``catalog_coverage`` reports: the row's own link when
+# it has one, its lane text otherwise. That is ``catalog_policy.row_section_key`` in SQL, and it has
+# to be the one rule rather than a restatement — a desk that groups by the link while the work list
+# groups by the text can call a vertical empty in one panel and show three of its rows in the next,
+# and the lead has no way to tell which panel is lying.
+def vertical_key(through=''):
+    return Coalesce(f'{through}section__key', f'{through}niche')
+
+
+def catalog_coverage() -> list:
+    """Every vertical's filing numbers, from one query each, for whoever has to act on them.
+
+    These numbers were born in ``audit_catalog_duplicates --coverage``, which was the right tool for
+    the question they first answered — "may a uniqueness rule land" — asked once, by one person, at a
+    terminal. The curator desk now asks them on every panel open, and both readers have to be
+    handed the same figures: a report a lead trusts beside a screen that quietly disagrees is worse
+    than no screen. So the counting moves here and the command keeps only what genuinely needs
+    Python — the duplicate scan, the shelf-word drift, the code index's ownership.
+
+    Two readings worth knowing before the numbers are used:
+
+    * An empty option list is ``[]``, not ``NULL``: every row filed before variants existed stores
+      one, so ``sized`` has to reject ``[]`` as well as null or the seeded catalogue reports every
+      row as carrying sizes.
+    * Rows are grouped by the vertical, not by their own ``section_id``. A row with no link but a
+      lane text lands in that lane's figures, which is what the merchant's picker already shows them
+      — the honest change is that the desk now counts rows the old per-link table left out.
+
+    :returns: one dict per active vertical, in panel order, with ``key``, ``name``, ``nameSw``,
+        ``rows``, ``live``, ``pending``, ``tapped``, ``shops``, ``coded``, ``sized``, ``wordsFiled``,
+        ``wordsUnused``, ``asksOpen``
+    """
+    # ``distinct`` on every count because a row with two shops' shelves arrives twice through the
+    # join, and ``Count`` would report the row as tapped for both.
+    rows = {stats['vertical']: stats for stats in MasterProduct.objects.annotate(
+        vertical=vertical_key(),
+        barcode_len=Length(Trim('barcode')),
+    ).values('vertical').annotate(
+        rows=Count('pk', distinct=True),
+        live=Count('pk', distinct=True, filter=Q(is_active=True)),
+        pending=Count('pk', distinct=True, filter=Q(review_status='pending')),
+        tapped=Count('pk', distinct=True, filter=Q(shop_products__is_active=True)),
+        shops=Count('shop_products__shop', distinct=True, filter=Q(shop_products__is_active=True)),
+        coded=Count('pk', distinct=True, filter=Q(barcode_len__gt=0)),
+        sized=Count('pk', distinct=True, filter=(
+            (~Q(size_options=None) & ~Q(size_options=[]))
+            | (~Q(colour_options=None) & ~Q(colour_options=[])))),
+    ).order_by()}
+
+    # ``wordsUnused`` reads the link WP4 added, not the spelling a row was typed with: a row filed
+    # under an old name for a word a lead has since retitled looks like it uses that word to a text
+    # scan, which is the fork the link exists to close. The command still prints the text-only rows
+    # beside it, so a curator can see both readings disagree rather than being shown one as truth.
+    words = {stats['section_id']: stats for stats in CatalogCategory.objects.filter(
+        is_active=True,
+    ).values('section_id').annotate(
+        filed=Count('pk', distinct=True),
+        unused=Count('pk', distinct=True, filter=Q(master_products__isnull=True)),
+    ).order_by()}
+
+    # An ask carries no vertical of its own: it belongs to the row it asks about, so it is placed by
+    # that row's link and lands in the lane the merchant was browsing when they filed it.
+    asks = {stats['vertical']: stats['count'] for stats in CatalogEdit.objects.filter(
+        action='requested',
+    ).annotate(vertical=vertical_key('master_product__')).values('vertical').annotate(
+        count=Count('pk')).order_by()}
+
+    out = []
+    for section in CatalogSection.objects.filter(is_active=True).order_by('sort_order', 'name'):
+        stats = rows.get(section.key, {})
+        listed = words.get(section.pk, {})
+        out.append({
+            'key': section.key, 'name': section.name, 'nameSw': section.name_sw,
+            'rows': stats.get('rows', 0), 'live': stats.get('live', 0),
+            'pending': stats.get('pending', 0), 'tapped': stats.get('tapped', 0),
+            'shops': stats.get('shops', 0), 'coded': stats.get('coded', 0),
+            'sized': stats.get('sized', 0),
+            'wordsFiled': listed.get('filed', 0), 'wordsUnused': listed.get('unused', 0),
+            'asksOpen': asks.get(section.key, 0),
+        })
+    return out

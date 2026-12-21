@@ -44,7 +44,7 @@ to, and an ask does not spend a typist's daily writes.
 "lita 20" restock one shelf instead of starting twins, and a bulk tap stops walking every shelf of
 a family per line.
 
-## In progress — the rest of WP5
+## Finished — the rest of WP5
 
 One shop, one live line per catalogue row and variant, held by the table
 (`uniq_shelf_line_per_shop_row_and_variant`). The tap aimed at the right line already; aiming is
@@ -70,7 +70,7 @@ table and a retired twin is allowed; the gate stops and names the bucket on a ta
 index off; and the audit's shelf section counts splits on the words a merchant reads, not the keys
 the rule trusts, so it keeps telling the truth once the rule makes the obvious split impossible.
 
-## Hazards on this step
+## Hazards on the shelf rule (WP5)
 
 - **The deploy order matters.** Run `audit_catalog_duplicates --coverage` on production first. If
   it reports splits, they have to be merged or retired before `migrate`, or the deploy stops.
@@ -82,6 +82,79 @@ the rule trusts, so it keeps telling the truth once the rule makes the obvious s
 - **The rule is only as good as the fold.** `variant_key_part` is the single folding used by the
   keys, the tap, and the audit's shelf section. A second folding anywhere would let one tool see a
   twin another tool does not.
+
+## In progress — WP7, the desk's scoreboard
+
+The desk today opens on one vertical's row list. What a lead actually needs on Monday is the tree:
+which verticals are behind, which filed words no row has taken, and which shops are asking for a size
+nobody filed. That is a number problem before it is a screen, and the number problem has two halves.
+
+**Done — one builder for the numbers (step 2).** `apps/products.selectors.catalog_coverage()` counts
+each vertical's rows, live rows, pending filings, tapped rows, shops carrying them, coded rows, rows
+carrying sizes, words filed, words still without a row, and open asks — four queries total, whatever
+the size of the catalogue. `audit_catalog_duplicates --coverage` prints from it, and the desk will be
+served from it, so a lead arguing from the report and a curator reading the panel are arguing about the
+same figures. The command keeps what genuinely needs Python: the duplicate scan, the shelf-word drift,
+the code index's ownership.
+
+The numbers moved, and the move is the point:
+
+- Rows group by the vertical a merchant reaches them from — the row's link, else its lane text — which
+  is the rule `catalog_policy.row_section_key` already uses for who may file what. The old table
+  grouped by the link alone, so it could print `Nyumba` as empty while its lane held a row.
+- `wordsUnused` now reads the WP4 link instead of a row's spelling of the word's text. A row that only
+  *names* a word keeps its own spelling through a rename, which is the fork WP4 closed; the command
+  still prints those text-only rows on their own line, so both readings are visible.
+
+One hazard in the builder cannot be closed by a test, because the test database is not the database
+that will run it: SQLite and Postgres can answer "is this JSON column empty" and "how long is this
+barcode after trimming" differently. So the report asks both questions twice — once through the
+builder, once by walking the rows the old way — and prints the comparison. On the dev file it reads
+`SQL and Python agree on codes and sizes here: 1 coded row, 54 carrying options`. The same line on
+production, run by hand before the desk is trusted, is what says the numbers hold there too; if the
+two ever disagree the line turns red and names the figures, because a desk served a count its own
+database contradicts is worse than no desk.
+
+On the dev database, after this change: `Elektroniki na Teknolojia` 223 rows (222 linked plus one
+unlinked 2026-12-16 row whose lane text says electronics — a row the electronics picker really does
+show), `Gari na Usafiri` 51, `Chakula na Vyakula` 4, `Nyumba` 1 (retired, 0 live), the other seven
+zero; 279 of 279 rows land in a filed vertical.
+
+What proves it: 607 tests pass, 15 of them new; six mutation checks each break exactly one test — a
+`tapped` count without `distinct` (two shops reading as two taps of one row), `sized` asking only
+whether the column is null (every row filed before variants stored `[]`, so the whole catalogue reads
+as sized), `sized` losing its colour half (a bucket in three colours reading as unsized), `coded`
+ignoring spaces (a barcode of `'   '` counted as a code), grouping by the link alone (the lane-text row
+vanishing from its vertical), and the word count ignoring the link (every filed word reading as empty).
+The report's printed line is asserted equal to the dict the desk will be given, and the query count is
+pinned at four so a thirteenth vertical cannot turn a panel open into a scan per lane.
+
+**Next in WP7.** Step 3 puts those fields on `GET /api/v1/catalog/sections/`, whose per-vertical
+pending count currently costs one query each, and where the desk's work list has to offer a row
+belonging to no vertical instead of dropping it. Step 4 gives a shop's ask a state — open, answered,
+refused — so a curator answering one closes it, a second shop asking the same thing merges into the
+same line, and a refusal travels back to the shop that asked. Step 5 is the screen, which waits until
+the doors behind it are real.
+
+## Hazards on the scoreboard (WP7)
+
+- **Two definitions of a row's vertical.** The report groups one way and the desk's queue another is
+  how a panel says a lane is empty while a lead's queue holds three of its rows. Both have to read
+  `vertical_key()`; the row belonging to no vertical is the case that has to stay visible rather than
+  vanish from a facet list.
+- **A pending count fetched per vertical.** Twelve lanes, thirteen queries, and the desk opens the way
+  the catalogue grows. The collapse to one aggregate is the point of step 3, and it is only provable by
+  pinning the query count.
+- **An answered ask that rewrites history.** Filling a size onto a row must not edit the shop's ask out
+  of existence — the ledger is the only record of why the row says what it says. Answering writes a
+  second edit beside it.
+- **A refused ask that dies silently.** The rep who asked needs "no", or they keep tapping a size the
+  platform will never file. A refusal that never returns to the shop is worse than no ask feature.
+- **`wordsUnused` counted as "no row mentions this word".** Rows filed under a word before it was
+  renamed would keep the old word looking used. The count is on the link, and the text-only rows are
+  reported separately so the disagreement is visible.
+- **`sized` tested as "the column is filled".** The default is an empty list, not null, on every row
+  filed before variants existed.
 
 ## Next
 
@@ -103,9 +176,9 @@ chip added, sell two, and read six left on that single line. Codes stay blank in
 somebody reads them off boxes, and the same sheet has to be run against production once the rule is
 deployed there.
 
-**WP7 — the curator desk's scoreboard and field-shape authoring.** Coverage, gaps and pending
-asks per vertical on one screen, and a curator able to author the shape of a row (which options,
-which codes) rather than only its text. The asks that WP5 started filing are the input.
+**WP7's other half — field-shape authoring.** A curator able to author the shape of a row (which
+sizes and colours it offers, which codes belong to each) rather than only its text. The scoreboard
+above is what tells them which row needs it; the asks in step 4 are the input.
 
 **WP8 — indexes and trigram search, only when measured.** No index goes in because it looks
 obvious. The scan says which lookups are being done and how often; if a search is slow it gets an
@@ -136,10 +209,13 @@ testing rather than production's traffic:
 
 - 279 rows. `Elektroniki na Teknolojia` 222, `Gari na Usafiri` 51 (filed the same day, below),
   `Chakula na Vyakula` 4 (2 live, 2 pending), the other nine verticals zero — every one of them
-  already has its twelve shelf words filed, so they are empty of rows, not of shape.
+  already has its twelve shelf words filed, so they are empty of rows, not of shape. These are the
+  link-only readings; from WP7 step 2 the same table groups a row into the vertical its lane text
+  reaches, which moves one live electronics row and one retired home row into the open (223 and 1).
 - 0 identity clashes, 1 code clash: `6100111222333` printed both on a 25L plastic basin and on an
-  iPhone case size, so one of the two cannot be sold by scan until a lead edits it. 227 rows carry
-  no code at all, including every vehicle row: inventing a code is worse than filing none.
+  iPhone case size, so one of the two cannot be sold by scan until a lead edits it. 278 of the 279
+  rows carry no code at all — every vehicle row among them — because inventing a code is worse than
+  filing none, and a till that cannot scan a box says so on its own.
 - 2 rows linked to no vertical, 1 naming a shelf with text instead of a link. Both are dev rows
   dated 2026-12-16, before the linking rule existed, and nothing writes that shape any more — the
   importer files a row against a word object, and the curation serializer makes `section` and

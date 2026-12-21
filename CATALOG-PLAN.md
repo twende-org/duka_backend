@@ -225,6 +225,12 @@ returns them), and answering does not file the size — that is WP7's other half
   caller cannot file a question that never reaches the queue. The remaining hole is a write that bypasses
   it — an `update()`, a raw insert, a restore of a deleted row — which lands a blank status the desk
   reads as "not an ask". `0036`'s backfill is the repair for rows already in that shape.
+- **A dedupe that only recognises asks filed after it was written.** `_report_shop_variant` matches an
+  earlier ask on `after__key`, the fold, and that key only exists on rows filed from now on. An ask from
+  before `0036` carries the shop's own value but no key, so the same chip tapped again files a second row
+  instead of merging. The desk still shows one line — `catalog_asks` groups on the folded value — and
+  answering closes both rows, so only the ledger carries the duplicate. Writing the key into old snapshots
+  would edit an audit record, which the "answered ask that rewrites history" hazard above refuses.
 - **`wordsUnused` counted as "no row mentions this word".** Rows filed under a word before it was
   renamed would keep the old word looking used. The count is on the link, and the text-only rows are
   reported separately so the disagreement is visible.

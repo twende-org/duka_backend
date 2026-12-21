@@ -12,7 +12,7 @@ from .models import (
 from .catalog_fields import (
     COLOUR_WORDS, catalog_code_key, catalog_identity, fold_measures, measure_like, name_anchor,
     offers_variant, option_shape, product_columns_from_specs, variant_advice, variant_choice,
-    variant_label, variant_lists,
+    variant_key_part, variant_label, variant_lists,
 )
 
 
@@ -942,13 +942,16 @@ def _carried_variant(shop, master, size: str, colour: str):
     if not (size or colour):
         return rows.first()
 
-    wanted = [fold_measures(value).lower() for value in (size, colour)]
-    for product in rows:
-        held = [fold_measures(product.size or '').lower(),
-                fold_measures(product.color or '').lower()]
-        if all(not want or held[position] == want for position, want in enumerate(wanted)):
-            return product
-    return None
+    # Read off the folded columns rather than by folding every shelf in Python. The rule is the one
+    # this function has always had — a tap naming only a size matches a shelf of that size whatever
+    # colour it holds, and a blank half asks nothing of the shelf — but it is a query now, so a
+    # warehouse tapping a hundred-row order does not walk its own shelves once per line.
+    match = {}
+    if size:
+        match['size_key'] = variant_key_part(size)
+    if colour:
+        match['colour_key'] = variant_key_part(colour)
+    return rows.filter(**match).first()
 
 
 def _report_shop_variant(shop, row, user, request):

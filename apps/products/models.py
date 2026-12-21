@@ -7,7 +7,9 @@ from django.db.models.functions import Lower
 from apps.shops.models import Shop, Branch
 # pyrefly: ignore [missing-import]
 from apps.core.models import CoreModel
-from .catalog_fields import catalog_code_key, catalog_identity, code_entries_for
+from .catalog_fields import (
+    catalog_code_key, catalog_identity, code_entries_for, variant_key_part,
+)
 
 class Category(CoreModel):
     shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name='categories')
@@ -504,6 +506,13 @@ class Product(CoreModel):
     weight = models.CharField(max_length=100, blank=True, null=True)
     size = models.CharField(max_length=100, blank=True, null=True)
     color = models.CharField(max_length=100, blank=True, null=True)
+    # ``variant_key_part(size)`` and the same for the colour, written on every save. The two
+    # columns above keep the rep's spelling because a receipt should read the way the shop typed it;
+    # these are what decides whether a tap restocks a shelf or builds a twin of it, and what a
+    # database rule can be enforced on. Blank where the shop never named a variant, which is every
+    # row a plain product has ever had.
+    size_key = models.CharField(max_length=100, blank=True, default='', db_index=True)
+    colour_key = models.CharField(max_length=100, blank=True, default='', db_index=True)
     store_location = models.CharField(max_length=100, blank=True, null=True)
     moq = models.IntegerField(default=1)
     expiry_date = models.DateField(blank=True, null=True)
@@ -554,7 +563,15 @@ class Product(CoreModel):
     supplier_shop_id = models.CharField(max_length=255, blank=True, null=True)
     
     is_active = models.BooleanField(default=True)
-    
+
+    def save(self, *args, **kwargs):
+        # Derived on every write, the way a master row keeps its own identity key fresh: the tap's
+        # match and the uniqueness rule read these, so they cannot be allowed to fall behind the
+        # spelling a rep typed.
+        self.size_key = variant_key_part(self.size or '')
+        self.colour_key = variant_key_part(self.color or '')
+        super().save(*args, **kwargs)
+
     def __str__(self):
         return self.name
 

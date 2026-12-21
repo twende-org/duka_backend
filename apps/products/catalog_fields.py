@@ -878,6 +878,18 @@ def clean_variant_options(raw) -> list:
     return out
 
 
+def variant_key_part(value) -> str:
+    """One half of a shelf's variant, folded the way a shelf is compared, not displayed.
+
+    ``Product.size`` keeps the rep's own spelling — "20 Litres" reads better on a receipt than
+    "20l" — while the match that decides whether a tap restocks a shelf or builds a twin runs on
+    this. One builder, because the tap, the audit and the uniqueness rule below all have to agree
+    on when two spellings are one bucket; two spellings of the folding is how a shop ends up with
+    two rows of stock for the same shelf.
+    """
+    return fold_measures(value).lower()
+
+
 def code_entries_for(barcode, size_options, colour_options) -> list:
     """``[(code, scope, option_value)]`` for every code printed on a row's boxes.
 

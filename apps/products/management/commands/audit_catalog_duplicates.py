@@ -16,6 +16,8 @@ deliberately, and 222 empty boxes are not 222 copies of one product.
     python manage.py audit_catalog_duplicates
     python manage.py audit_catalog_duplicates --coverage   # plus how full each vertical is
 """
+from collections import Counter
+
 from django.core.management.base import BaseCommand
 from django.db.models import Count, Q
 
@@ -205,6 +207,35 @@ class Command(BaseCommand):
             f'Codes the index gives to another row: {unowned} — scanning that box opens the other '
             'product, so this row cannot be sold by scan. The doors refuse new ones; these are rows '
             'that shared a box before the rule, or a row whose index was never written.'))
+        self._shelves()
+
+    def _shelves(self):
+        """What one catalogue row and variant looks like across the shops that carry it.
+
+        A tap that misses the shelf it should restock leaves two rows of stock for one bucket, and
+        the till's count is then wrong in a way nobody can see from either row. The number is read
+        off the folded keys, so "20 Litres" beside "20L" counts as the split it is.
+        """
+        shelves = Counter(Product.objects.filter(
+            master_product__isnull=False, is_active=True,
+        ).values_list('shop_id', 'master_product_id', 'size_key', 'colour_key'))
+        split = [item for item, held in shelves.items() if held > 1]
+        named = ', '.join(f'{str(master)[:8]} as "{size or colour}"'
+                          for _shop, master, size, colour in split[:5])
+        self.stdout.write(self.style.WARNING(
+            f'Shelves holding one catalogue row and variant twice: {len(split)} — stock for that '
+            'bucket is counted in two places, and a uniqueness rule on these would refuse one of '
+            f'them{". First few: " + named if named else ""}.'))
+        # The reading above only means something if the keys are real, and an empty key beside a
+        # spelled-out size is the shape of a table nobody backfilled. Cheap to ask in SQL, which
+        # matters because this is the merchants' own product table.
+        unkeyed = Product.objects.filter(
+            master_product__isnull=False,
+        ).exclude(size='').exclude(size__isnull=True).filter(size_key='').count()
+        self.stdout.write(self.style.WARNING(
+            f'Shelves naming a size with no key written for it: {unkeyed} — the tap matches on the '
+            'key, so these restock by luck. A number here means the column was added and never '
+            'filled, not that the shops are clean.'))
 
     def _report(self, title, groups):
         """``groups`` are ``(label, rows)`` pairs, where the label is a folded code or ``None``.

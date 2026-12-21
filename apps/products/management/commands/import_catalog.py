@@ -41,11 +41,13 @@ from apps.core.catalog_policy import (
 )
 from apps.products.models import CatalogCategory, CatalogSection, MasterProduct
 from apps.products.services import (
-    catalog_barcode_clash, catalog_name_clash, catalog_snapshot, catalog_variant_clash,
+    catalog_code_clashes, catalog_name_clash, catalog_snapshot, catalog_variant_clash,
     log_catalog_edit,
 )
 # pyrefly: ignore [missing-import]
-from apps.products.catalog_fields import catalog_identity, clean_variant_options, variant_advice
+from apps.products.catalog_fields import (
+    catalog_code_key, catalog_identity, clean_variant_options, code_entries_for, variant_advice,
+)
 from apps.users.models import User
 
 TRUTHY = {'1', 'true', 'yes', 'y', 'ndiyo', 'imei'}
@@ -201,8 +203,13 @@ class Command(BaseCommand):
                 continue
             word = cells['_word']
             seen_names.setdefault(catalog_identity(cells['brand'], cells['name']), number)
-            if cells['barcode']:
-                seen_codes.setdefault(cells['barcode'], number)
+            # Folded, and every code the row states: "618-9…" above "6189…" is one box listed twice
+            # in one sheet, which is the collision the catalogue refuses below by key too.
+            for code, _scope, _option in code_entries_for(cells['barcode'], cells.get('sizes'),
+                                                           cells.get('colours')):
+                key = catalog_code_key(code)
+                if key:
+                    seen_codes.setdefault(key, number)
             plan.append((number, cells, word))
         return plan, problems
 
@@ -258,13 +265,24 @@ class Command(BaseCommand):
         variant = catalog_variant_clash(name, brand)
         if variant:
             return variant
-        if cells['barcode'] and not ean_check_digit_ok(cells['barcode']):
-            return f'barcode "{cells["barcode"]}" has a wrong check digit — a till would mis-scan it'
-        code_clash = catalog_barcode_clash(cells['barcode'])
-        if code_clash is not None:
-            return f'barcode already filed under "{str(code_clash).strip()}"'
-        if cells['barcode'] and cells['barcode'] in seen_codes:
-            return f'same barcode as row {seen_codes[cells["barcode"]]} of this sheet'
+        # Every code the row will carry, not just the barcode column: a sheet that lists a size with
+        # its own box is filing that code too, and a wrong guard digit on it sells the wrong stock.
+        entries = code_entries_for(cells['barcode'], cells.get('sizes'), cells.get('colours'))
+        for code, scope, option, other, held in catalog_code_clashes(entries):
+            named = 'Barcode' if scope == 'row' else f'Barcode on {scope} "{option}"'
+            rival = (f'already on "{str(other).strip()}" as "{held}"' if held else
+                     f'already filed under "{str(other).strip()}"')
+            return f'{named} "{code}" is {rival}'
+        for code, scope, option in entries:
+            key = catalog_code_key(code)
+            if not key:
+                continue
+            if not ean_check_digit_ok(code):
+                named = 'Barcode' if scope == 'row' else f'Barcode on {scope} "{option}"'
+                return f'{named} "{code}" has a wrong check digit — a till would mis-scan it'
+            earlier = seen_codes.get(key)
+            if earlier:
+                return f'same code as row {earlier} of this sheet'
         return None
 
     # ── writing ──────────────────────────────────────────────────────────────

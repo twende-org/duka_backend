@@ -1,4 +1,4 @@
-from django.db import models
+from django.db import models, transaction
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db.models import Q
@@ -7,7 +7,7 @@ from django.db.models.functions import Lower
 from apps.shops.models import Shop, Branch
 # pyrefly: ignore [missing-import]
 from apps.core.models import CoreModel
-from .catalog_fields import catalog_identity
+from .catalog_fields import catalog_code_key, catalog_identity, code_entries_for
 
 class Category(CoreModel):
     shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name='categories')
@@ -260,9 +260,92 @@ class MasterProduct(CoreModel):
             self.section_id = word.section_id
             self.niche = word.section.key
         super().save(*args, **kwargs)
+        # A partial write means the columns these codes are read from were not touched, so the
+        # index keeps the last full picture instead of a stale half of an object in memory.
+        if kwargs.get('update_fields') is None:
+            self.record_codes()
+
+    def code_entries(self) -> list:
+        """Every code printed on this row's boxes: ``[(code, scope, option_value)]``.
+
+        The family barcode plus the code each size and colour carries, because a case of 24 and one
+        bottle are different boxes. Built by the same function the filing doors and the backfill ask,
+        so a row cannot claim a code at the desk that its own index then refuses.
+        """
+        return code_entries_for(self.barcode, self.size_options, self.colour_options)
+
+    def record_codes(self):
+        """Rebuild this row's claim on its codes, keeping another row's claim ahead of it.
+
+        The table is an index rather than a second answer: ``barcode`` and the option lists stay
+        what the desk writes and what every reader shows, and this is what the database can
+        enforce about them. Codes this row no longer carries are dropped, so clearing a barcode
+        releases it for the next typist instead of reserving it forever.
+        """
+        claims = {}
+        for code, scope, option in self.code_entries():
+            key = catalog_code_key(code)
+            # A row carrying one code twice — the family box and a size filed with the same digits —
+            # owns it once, and the family wins because it is read first.
+            if key and key not in claims:
+                claims[key] = (str(code).strip(), scope, option)
+        with transaction.atomic():
+            # A lead's rejection releases the codes that row held, exactly as the guard lets a
+            # re-filing past a rejected row: without this, a curator who turns a filing down would
+            # keep its box claimed forever and the honest second attempt would be refused.
+            MasterProductCode.objects.filter(
+                code_key__in=list(claims), master__review_status='rejected').delete()
+            MasterProductCode.objects.filter(master=self).exclude(code_key__in=list(claims)).delete()
+            # ``ignore_conflicts`` is the whole collision policy, so say what it costs: the row
+            # keeps the code in its own columns and loses the claim here, which is why
+            # ``audit_catalog_duplicates --coverage`` counts codes no claim answers for.
+            MasterProductCode.objects.bulk_create(
+                [MasterProductCode(master=self, code=code, code_key=key, scope=scope,
+                                   option_value=option)
+                 for key, (code, scope, option) in claims.items()],
+                ignore_conflicts=True,
+            )
 
     def __str__(self):
         return f"{self.brand} {self.name}".strip()
+
+
+class MasterProductCode(CoreModel):
+    """One product code, with the single catalogue row that owns it.
+
+    A manufacturer's code is globally unique on the box, so the catalogue may hold it once.
+    Until now nothing could say that: the family barcode sat in a non-unique column guarded by
+    a read-then-write check, and a size's code sat inside a JSON list, where no index, no
+    constraint and no lookup could reach it. A code lives here once, pointed at the row and — for
+    a size or a colour — at the option it belongs to, so a till's scan answers with the exact
+    variant rather than the family.
+
+    Derived data, rebuilt by ``MasterProduct.save()`` and backfilled by the migration that adds
+    it. Nothing reads it to decide what a row is called, so deleting the table would cost the
+    guard and the lookup while leaving every shelf standing.
+    """
+
+    SCOPE_CHOICES = (
+        ('row', 'The product itself'),
+        ('size', 'One size'),
+        ('colour', 'One colour'),
+    )
+    master = models.ForeignKey(
+        MasterProduct, on_delete=models.CASCADE, related_name='codes',
+    )
+    code = models.CharField(max_length=100)
+    # ``catalog_code_key(code)`` — the spelling a scan arrives in, and what the rule below is
+    # enforced on, so a code retyped with spaces or in another case cannot slip a second owner in.
+    code_key = models.CharField(max_length=100, unique=True)
+    scope = models.CharField(max_length=8, choices=SCOPE_CHOICES, default='row')
+    option_value = models.CharField(max_length=100, blank=True, default='')
+
+    class Meta:
+        ordering = ['code']
+        verbose_name_plural = 'catalogue codes'
+
+    def __str__(self):
+        return f'{self.code} → {self.master}'
 
 
 class CatalogEdit(CoreModel):

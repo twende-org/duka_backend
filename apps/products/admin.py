@@ -6,10 +6,11 @@ from apps.products.models import (
     Inventory, InventoryMovement, Product, StockTransfer, MasterProduct, InventorySerialItem,
 )
 # pyrefly: ignore [missing-import]
-from apps.products.services import catalog_barcode_clash, catalog_name_clash, catalog_variant_clash
+from apps.products.services import catalog_code_clashes, catalog_name_clash, catalog_variant_clash
 # pyrefly: ignore [missing-import]
 from apps.products.catalog_fields import (
-    clean_variant_options, coerce_answers, fields_of, variant_advice, variant_answers, variant_lists,
+    clean_variant_options, code_entries_for, coerce_answers, fields_of, variant_advice,
+    variant_answers, variant_lists,
 )
 
 
@@ -181,9 +182,16 @@ class MasterProductAdminForm(forms.ModelForm):
                 variant = catalog_variant_clash(name, cleaned.get('brand') or '', exclude=self.instance)
                 if variant:
                     self.add_error('name', variant)
-        other = catalog_barcode_clash(cleaned.get('barcode'), exclude=self.instance)
-        if other is not None:
-            self.add_error('barcode', f'That code is already filed under "{str(other).strip()}".')
+        entries = code_entries_for(cleaned.get('barcode'), cleaned.get('size_options'),
+                                   cleaned.get('colour_options'))
+        for code, scope, option, other, held in catalog_code_clashes(entries, exclude=self.instance):
+            column = {'size': 'size_options', 'colour': 'colour_options'}.get(
+                scope, 'barcode')
+            named = 'That code' if scope == 'row' else f'The code on "{option}"'
+            rival = (f'already on "{str(other).strip()}" as "{held}"' if held else
+                     f'already filed under "{str(other).strip()}"')
+            self.add_error(column if column in cleaned else 'barcode',
+                           f'{named} is {rival}. Edit that row instead.')
         return cleaned
 
 

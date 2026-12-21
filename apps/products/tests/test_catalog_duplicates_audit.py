@@ -40,7 +40,7 @@ class CatalogDuplicateScanTests(TestCase):
     def test_a_reused_barcode_is_reported_even_for_different_products(self):
         catalog('Oraimo Cable', brand='Oraimo', barcode='6291041500213')
         catalog('Baseus Cable', brand='Baseus', barcode='6291041500213')
-        self.assertIn('Same barcode: 1 clash(es)', run_scan())
+        self.assertIn('Same product code: 1 clash(es)', run_scan())
 
     def test_empty_barcodes_are_never_duplicates_of_each_other(self):
         # Every seeded row has a blank barcode; a scan that counted them would
@@ -48,7 +48,7 @@ class CatalogDuplicateScanTests(TestCase):
         for name in ('Spark 20', 'Galaxy A15', 'Power Bank 10000mAh', 'USB-C Cable'):
             catalog(name, barcode='')
         output = run_scan()
-        self.assertIn('Same barcode: 0 clash(es)', output)
+        self.assertIn('Same product code: 0 clash(es)', output)
         self.assertIn('4 rows carry no barcode', output)
 
     def test_only_shops_that_still_carry_a_row_count_towards_it(self):

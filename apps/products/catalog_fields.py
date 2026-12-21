@@ -598,6 +598,20 @@ def catalog_identity(brand, name) -> str:
     return ' '.join(sorted(fold_measures(f'{brand or ""} {name or ""}').split()))
 
 
+def catalog_code_key(code) -> str:
+    """A product code folded to the one spelling a scan arrives as.
+
+    A barcode is printed by the manufacturer, so two rows carrying the same digits are one
+    product claimed twice — the till cannot know which box the shop is holding. The typist's
+    spacing is the only thing standing between that row and the scan: a code pasted from a
+    supplier sheet reads "618-9104-150021-3" and the camera returns "61891041500213", while
+    an alphanumeric stock code arrives in whichever case the sheet happened to use. Stripping
+    separators and folding case is all this does; a leading zero is left alone, because
+    deciding whether "06189…" and "6189…" are one code is the manufacturer's job, not ours.
+    """
+    return re.sub(r'[\s-]+', '', str(code or '')).casefold()
+
+
 def name_anchor(text) -> str:
     """The word a duplicate has to share, for the scan to narrow on before it compares.
 
@@ -862,6 +876,20 @@ def clean_variant_options(raw) -> list:
         seen.add(folded)
         out.append({'value': value, 'barcode': ' '.join(barcode.split())[:VARIANT_BARCODE_MAX]})
     return out
+
+
+def code_entries_for(barcode, size_options, colour_options) -> list:
+    """``[(code, scope, option_value)]`` for every code printed on a row's boxes.
+
+    One builder because three doors file a row — the typing form, the admin desk and the
+    spreadsheet — and a migration has to seed the same index. A size is asked for its own code
+    because a bucket in two sizes ships two boxes, and it is the option's code, not the family's,
+    that the till reads.
+    """
+    sizes, colours = clean_variant_options(size_options), clean_variant_options(colour_options)
+    return ([(barcode, 'row', '')]
+            + [(opt['barcode'], 'size', opt['value']) for opt in sizes]
+            + [(opt['barcode'], 'colour', opt['value']) for opt in colours])
 
 
 def variant_lists(row) -> tuple:

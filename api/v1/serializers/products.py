@@ -7,10 +7,12 @@ from apps.shops.models import Shop, Branch
 # pyrefly: ignore [missing-import]
 from apps.core.catalog_policy import can_write_section
 # pyrefly: ignore [missing-import]
-from apps.products.services import catalog_barcode_clash, catalog_name_clash, catalog_variant_clash
+from apps.products.services import (
+    catalog_code_clashes, catalog_name_clash, catalog_variant_clash,
+)
 from apps.products.catalog_fields import (
-    clean_variant_options, coerce_answers, fields_of, variant_advice, variant_answers,
-    variant_lists,
+    clean_variant_options, coerce_answers, code_entries_for, fields_of, variant_advice,
+    variant_answers, variant_lists,
 )
 from apps.core.legacy import LegacyPrimaryKeyRelatedField, app_id
 from django.contrib.auth import get_user_model
@@ -638,13 +640,22 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
         if variant:
             raise serializers.ValidationError({'name': variant})
 
-        code = attrs.get('barcode', getattr(instance, 'barcode', ''))
-        other = catalog_barcode_clash(code, exclude=instance)
-        if other is not None:
-            raise serializers.ValidationError({
-                'barcode': f'That code is already filed under "{str(other).strip()}". '
-                           'Edit that row instead.',
-            })
+        # Every code this filing states, not just the column: a size's code is printed on the box a
+        # shop sells, and a row that quietly keeps a code two rows claim is the duplicate a till
+        # discovers rather than the desk.
+        entries = code_entries_for(
+            attrs.get('barcode', getattr(instance, 'barcode', '')),
+            attrs.get('size_options', getattr(instance, 'size_options', None)),
+            attrs.get('colour_options', getattr(instance, 'colour_options', None)),
+        )
+        for code, scope, option, owner, held in catalog_code_clashes(entries, exclude=instance):
+            field = {'size': 'sizeOptions', 'colour': 'colourOptions'}.get(scope, 'barcode')
+            named = 'That code' if scope == 'row' else f'The code on "{option}"'
+            rival = (f'already on "{str(owner).strip()}" as "{held}"' if held else
+                     f'already filed under "{str(owner).strip()}"')
+            raise serializers.ValidationError({field: (
+                f'{named} is {rival}. Edit that row instead of filing a second box.'
+            )})
 
 
 class SerialNumberInputSerializer(serializers.Serializer):

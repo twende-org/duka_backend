@@ -5,11 +5,14 @@ from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.core.exceptions import ValidationError
 from django.utils import timezone
-from .models import Inventory, InventoryMovement, MasterProduct, Product, Branch, Category, InventorySerialItem
+from .models import (
+    Inventory, InventoryMovement, MasterProduct, MasterProductCode, Product, Branch, Category,
+    InventorySerialItem,
+)
 from .catalog_fields import (
-    COLOUR_WORDS, catalog_identity, fold_measures, measure_like, name_anchor, offers_variant,
-    option_shape, product_columns_from_specs, variant_advice, variant_choice, variant_label,
-    variant_lists,
+    COLOUR_WORDS, catalog_code_key, catalog_identity, fold_measures, measure_like, name_anchor,
+    offers_variant, option_shape, product_columns_from_specs, variant_advice, variant_choice,
+    variant_label, variant_lists,
 )
 
 
@@ -175,15 +178,63 @@ def catalog_variant_payload(name, brand, exclude=None):
     return payload
 
 
-def catalog_barcode_clash(barcode, exclude=None):
-    """The other row already carrying this code, if any. Blank codes never clash."""
-    code = str(barcode or '').strip()
-    if not code:
+def code_claim(code):
+    """The whole claim on a product code: which row owns it, and which option it was printed on.
+
+    One folded lookup instead of a scan of every row: the till's camera returns "618-9104-150021-3"
+    and the sheet returned "61891041500213", and both have to land on the same box.
+    """
+    key = catalog_code_key(code)
+    if not key:
         return None
-    rows = MasterProduct.objects.filter(barcode=code).exclude(review_status='rejected')
-    if exclude is not None and getattr(exclude, 'pk', None) is not None:
-        rows = rows.exclude(pk=exclude.pk)
-    return rows.first()
+    return MasterProductCode.objects.filter(code_key=key).select_related('master').first()
+
+
+def _live_claim(code, exclude=None):
+    """The claim on ``code`` that a filing has to stand aside for, or ``None``.
+
+    A rejected row does not clash, exactly as the name guard treats it, so a lead who turned a
+    filing down can re-file it with the same box. One builder because every door has to answer this
+    the same way: the typing form, the desk, the spreadsheet, the photo reader.
+    """
+    claim = code_claim(code)
+    if claim is None or claim.master.review_status == 'rejected':
+        return None
+    if exclude is not None and getattr(exclude, 'pk', None) is not None \
+            and claim.master_id == exclude.pk:
+        return None
+    return claim
+
+
+def catalog_barcode_clash(barcode, exclude=None):
+    """The other row already carrying this code, if any. Blank codes never clash.
+
+    It asks the code table rather than the ``barcode`` column, and that is the difference that
+    matters: a size's or a colour's code used to live inside JSON, where no index and no constraint
+    could reach it, so two rows could each file one box as their "30L". Reading the table puts every
+    code a row prints — family, size or colour — under the same one rule, at the same speed.
+    """
+    claim = _live_claim(barcode, exclude=exclude)
+    return claim.master if claim is not None else None
+
+
+def catalog_code_clashes(entries, exclude=None):
+    """``[(code, scope, option_value, owner, owner_option)]`` for each code standing on another row.
+
+    The filing doors used to ask about one column — ``barcode`` — and so were blind to the codes a
+    row keeps in its size and colour lists, which are the ones printed on the boxes a shop actually
+    sells. Every door that files a row asks this instead, so one rule answers the typing form, the
+    desk, the spreadsheet and the photo reader rather than four versions of it.
+
+    The owner's own option comes back alongside the filing's because "that code is taken" is a
+    dead end, while "that code is the 30L of a row you already have" is an instruction.
+    """
+    clashes = []
+    for code, scope, option in entries:
+        claim = _live_claim(code, exclude=exclude)
+        if claim is not None:
+            clashes.append((str(code).strip(), scope, option, claim.master, claim.option_value))
+    return clashes
 
 
 def catalog_clash_payload(row, reason: str, *, typed_name=None):

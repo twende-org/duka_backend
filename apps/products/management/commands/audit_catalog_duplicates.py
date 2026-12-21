@@ -9,7 +9,8 @@ words hold, and how much of the tree is empty.
 Read-only on purpose, still: the desk that is arguing about a row should not settle it by
 running a command that moves one.
 
-``barcode`` compares filled codes only. Every seeded row has an empty barcode
+``barcode`` compares filled codes only — and every code a row states, the family's and each size
+and colour's, since those are the boxes a shop sells. Every seeded row has an empty barcode
 deliberately, and 222 empty boxes are not 222 copies of one product.
 
     python manage.py audit_catalog_duplicates
@@ -18,8 +19,11 @@ deliberately, and 222 empty boxes are not 222 copies of one product.
 from django.core.management.base import BaseCommand
 from django.db.models import Count, Q
 
-from apps.products.models import CatalogCategory, CatalogSection, MasterProduct, Product
+from apps.products.models import (
+    CatalogCategory, CatalogSection, MasterProduct, MasterProductCode, Product,
+)
 from apps.products.services import catalog_identity
+from apps.products.catalog_fields import catalog_code_key
 
 
 def _identity(row):
@@ -32,6 +36,18 @@ def _identity(row):
 def _word(text):
     """A shelf word compared the way a curator reads it: trimmed, case ignored."""
     return ' '.join(str(text or '').lower().split())
+
+
+def _holds(row, key) -> str:
+    """The option this row says carries that code, or '' when it is the row's own barcode.
+
+    Naming the size is the whole point of the line: "these two rows share a box" is a puzzle until
+    somebody is told it is the 30L bucket and an iPhone case that were filed with one set of digits.
+    """
+    for code, scope, option in row.code_entries():
+        if scope != 'row' and catalog_code_key(code) == key:
+            return f'"{option}"'
+    return ''
 
 
 
@@ -52,23 +68,33 @@ class Command(BaseCommand):
             ),
         ))
 
-        by_identity, by_barcode = {}, {}
+        by_identity, by_code = {}, {}
         for row in rows:
             by_identity.setdefault(_identity(row), []).append(row)
-            if row.barcode.strip():
-                by_barcode.setdefault(row.barcode.strip(), []).append(row)
+            # Every code the row states, folded the way the index folds it, so this scan can see a
+            # collision sitting on a size — which is the one that reaches a till before it reaches
+            # anyone's report. Two codes on the same row are not a row clashing with itself.
+            for code, _scope, _option in row.code_entries():
+                key = catalog_code_key(code)
+                if key:
+                    bucket = by_code.setdefault(key, [])
+                    if all(other.pk != row.pk for other in bucket):
+                        bucket.append(row)
 
         identity_clashes = [group for group in by_identity.values() if len(group) > 1]
-        barcode_clashes = [group for group in by_barcode.values() if len(group) > 1]
+        code_clashes = [(key, group) for key, group in by_code.items() if len(group) > 1]
 
         self.stdout.write(f'{len(rows)} catalogue rows checked.')
-        self._report('Same brand and name', identity_clashes)
-        self._report('Same barcode', barcode_clashes)
+        self._report('Same brand and name', [(None, group) for group in identity_clashes])
+        self._report('Same product code', code_clashes)
 
         blanks = sum(1 for row in rows if not row.barcode.strip())
         self.stdout.write('')
         self.stdout.write(self.style.WARNING(
             f'{blanks} rows carry no barcode, so they are never treated as duplicates of each other.'))
+        self.stdout.write(self.style.WARNING(
+            f'{sum(len(group) for group in by_code.values())} codes counted across those rows, on '
+            f'{len(by_code)} distinct boxes.'))
 
         # The one thing that makes this scan lie now that the rule is in the table: a row whose
         # stored key was written around by an ``update()`` rather than a ``save()``. The rule
@@ -81,7 +107,7 @@ class Command(BaseCommand):
                 'see on these. First few: '
                 + ', '.join(f'{str(row.pk)[:8]} {row.brand} {row.name}' for row in stale[:5])))
 
-        if not identity_clashes and not barcode_clashes:
+        if not identity_clashes and not code_clashes:
             self.stdout.write(self.style.SUCCESS('No duplicates found — a uniqueness rule can go live safely.'))
 
         if options.get('coverage'):
@@ -164,13 +190,37 @@ class Command(BaseCommand):
         self.stdout.write(self.style.WARNING(
             f'Filed words carrying no Swahili label: {unlabelled} — merchants read these in '
             'English, and every vertical filled later inherits the mix.'))
+        # The code index's equivalent of the stale-identity line above, and it earns its place twice
+        # over: it counts the rows that shared a box before the rule existed, and it reads zero only
+        # when every row's save() actually wrote the index. A server still running the code before
+        # this package would report every code as unclaimed rather than reporting nothing.
+        claims = {claim.code_key: claim.master_id for claim in MasterProductCode.objects.all()}
+        unowned = 0
+        for row in rows:
+            for code, _scope, _option in row.code_entries():
+                key = catalog_code_key(code)
+                if key and claims.get(key) != row.pk:
+                    unowned += 1
+        self.stdout.write(self.style.WARNING(
+            f'Codes the index gives to another row: {unowned} — scanning that box opens the other '
+            'product, so this row cannot be sold by scan. The doors refuse new ones; these are rows '
+            'that shared a box before the rule, or a row whose index was never written.'))
 
     def _report(self, title, groups):
+        """``groups`` are ``(label, rows)`` pairs, where the label is a folded code or ``None``.
+
+        A code clash has to read differently from a name clash: the two rows are named quite
+        differently, so the digits are the only thing saying they are one product — and which box
+        each row claims holds it is the part a lead has to go and edit.
+        """
         self.stdout.write('')
         self.stdout.write(self.style.MIGRATE_HEADING(f'{title}: {len(groups)} clash(es)'))
-        for group in sorted(groups, key=lambda g: -len(g)):
-            self.stdout.write('  ' + '  |  '.join(
+        for label, group in sorted(groups, key=lambda pair: -len(pair[1])):
+            if label:
+                self.stdout.write(f'  {label}')
+            self.stdout.write('    ' + '  |  '.join(
                 f'{str(row.pk)[:8]} {row.brand} {row.name} '
                 f'({row.niche}/{row.category_name}) carried by {row.shops_carrying}'
+                + (f' — on {_holds(row, label)}' if _holds(row, label) else '')
                 for row in sorted(group, key=lambda r: (r.created_at, r.pk))
             ))

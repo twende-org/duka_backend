@@ -56,7 +56,9 @@ from apps.core.assistant import AssistantError, extract_catalog_products
 from apps.products.catalog_ai import (
     offered_words, prompt_words, shape_drafts, unit_tracked,
 )
-from apps.products.catalog_fields import MAX_FIELDS_PER_WORD, fields_of, normalize_fields
+from apps.products.catalog_fields import (
+    MAX_FIELDS_PER_WORD, catalog_code_key, fields_of, normalize_fields,
+)
 
 LOW_STOCK_TRUTHY = {'1', 'true', 'yes'}
 CATALOG_PAGE_SIZE = 24
@@ -442,9 +444,15 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
             rows = rows.filter(submitted_by=str(user.pk))
         search = (params.get('search') or params.get('q') or '').strip()
         if search:
-            rows = rows.filter(
-                Q(name__icontains=search) | Q(brand__icontains=search) | Q(barcode__icontains=search)
-            )
+            found = (Q(name__icontains=search) | Q(brand__icontains=search)
+                     | Q(barcode__icontains=search))
+            key = catalog_code_key(search)
+            if key:
+                # Digits typed at the desk are a scan of a box, and the box may be one a row keeps
+                # on a size rather than in its barcode column. Without the index this search answers
+                # "nothing filed" and the lead files the duplicate they came to check for.
+                found |= Q(codes__code_key=key)
+            rows = rows.filter(found).distinct()
         return rows
 
     def _readable_word_name(self, raw):

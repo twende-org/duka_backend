@@ -260,11 +260,39 @@ copy so each language puts it where that language puts it, and the actions wrapp
 of past its edge. The dev database was then put back as it was found: the size removed, the ask open
 again, the scratch lead and its ledger rows deleted.
 
-**Next in WP7.** Two known gaps, both small and both honest about being open. Nothing lists a shop's own
-asks back to the shop — only the next tap of that chip returns the answer, so a rep who restocks and never
-taps the chip again is never told. And answering does not file the size: the desk sends the lead to the row
-where sizes are filed, which is the right division of labour, but it is still two steps. Field-shape
-authoring — WP7's other half — is what collapses them.
+**Done — the shop hears the answer without asking again (step 6).** `GET /api/v1/catalog/asks/mine/`
+answers one caller: whoever is signed in, about every shop their live membership reaches. There is no
+`shop` parameter to forge, so a rep cannot read a rival duka's refusals, and a stranger gets a 401. It
+returns the same grouped lines the lead's desk reads — `catalog_asks()` with a `shop_ids` filter rather
+than a second grouping, because two ways of folding six spellings of one size into one line is how the
+desk and the shelf start telling different stories about the same ask.
+
+The line now carries `spellings` and `shopIds` for that screen. `spellings` is every spelling that folded
+onto the line, because the desk serves the first one and the chip on this shelf may carry a later one;
+matching on the served value alone would leave the refused size sitting unmarked. Folding again in the
+browser was the alternative, and it is the second definition this table exists to avoid. `shopIds` lets
+the picker keep only the duka it is stocking.
+
+On the shop's side the answer arrives where the question was asked: the size chip itself. A declined size
+carries a struck circle and its sentence the moment the sheet opens, not after another restock tap, and
+choosing it prints the lead's own words unchanged. A question still waiting is marked differently, an
+answered one is left plain — a filed size is stock, not a debt — and the wording exists in both languages.
+
+What proves it: 631 backend tests pass on SQLite and again on Postgres, with four new ones on the door (a
+refusal read back verbatim including the reason; a shop seeing its own lines and not a rival's; one shop
+spelling one size twice still being one line carrying both spellings; and an empty list for a shop that
+never asked, 401 for a stranger). 200 frontend tests pass across 18 files — 7 on the sheet's marking, 3 on
+the bridge, 2 on the picker keeping another duka's news off this shelf — and `tsc -p tsconfig.app.json` is
+clean.
+
+Not yet clicked. The browser pass on this one is blocked on a dev sign-in, not on the code: the hand-test
+needs a rep and a lead logged in against the dev file, and setting a scratch password there needed approval
+that has not been given. Until it is walked, the chip's sentence is known from tests and from the served
+JSON, not from a screen.
+
+**Next in WP7.** One known gap. Answering does not file the size: the desk sends the lead to the row where
+sizes are filed, which is the right division of labour, but it is still two steps. Field-shape authoring —
+WP7's other half — is what collapses them.
 
 ## Hazards on the scoreboard (WP7)
 
@@ -275,10 +303,21 @@ authoring — WP7's other half — is what collapses them.
   a real Postgres turned up two of the same class: `carried_variants` read an unordered table, which made
   the database — not the merchant — decide which spelling of one size the picker's chip shows, and a test
   rebuilt the index with `WHERE "is_active" = 1`, a comparison only SQLite understands. Every migration
-  step is now rehearsed on Postgres before it is called done: `initdb` a scratch cluster in `/tmp`, start
+  step is rehearsed on Postgres before it is called done: `initdb` a scratch cluster in `/tmp`, start
   it on a spare port, point a throwaway settings module at it, then `migrate`, `migrate products 0033`,
   `migrate products` — apply, reverse, re-apply, on the engine that actually ships. A migration that has
   only ever met SQLite is untested code.
+- **The rehearsal depended on remembering to run it.** Since 2026-12-22 the CI workflow carries a
+  `test-postgres` job beside the SQLite one: a `postgres:16-alpine` service matching production,
+  `migrate --noinput` against an empty database the way the deploy's one-off container runs it, then the
+  whole suite with `POSTGRES_DB` set. `build-and-push` needs both jobs, so an engine-only break stops the
+  image instead of stopping the deploy. That the job bites was proved rather than assumed: a scratch
+  migration doing `Min('pk')` on a shelf's UUID applied fine on SQLite — `scratch picked None`, 19 tests
+  green — and the same file on Postgres aborted with `function min(uuid) does not exist`, the sentence
+  that killed the `0035` release. The file was deleted and the scratch cluster, which listened on
+  `127.0.0.1:55432` only, was stopped and removed; the dev database still reads `0036` as its head.
+  Reversing a migration remains a hand step — CI guarantees the forward path on the shipping engine, not
+  the rollback, because most historical migrations were never written to reverse.
 - **Two definitions of a row's vertical.** The report groups one way and the desk's queue another is
   how a panel says a lane is empty while a lead's queue holds three of its rows. Both have to read
   `vertical_key()`; the row belonging to no vertical is the case that has to stay visible rather than
@@ -292,9 +331,9 @@ authoring — WP7's other half — is what collapses them.
   filing is its own `edited` entry made through the row's door. The hazard left is a future door that
   "helpfully" overwrites the request payload with the answer.
 - **A refused ask that dies silently.** The rep who asked needs "no", or they keep tapping a size the
-  platform will never file. The refusal now returns on the next tap of that chip, with the reason — but
-  only on the next tap. A shop that asked and never restocks hears nothing, which is what the desk's
-  own ask list in step 5 has to close.
+  platform will never file. Closed in step 6 from both ends: the answer still returns on the next tap of
+  that chip, and the chip is marked with it before the tap. What remains is reach, not timing — a rep who
+  never opens the picker again reads nothing, because there is no channel to their shelf except the picker.
 - **An ask filed with no state is invisible.** `log_catalog_edit` derives `open` from the action, so a
   caller cannot file a question that never reaches the queue. The remaining hole is a write that bypasses
   it — an `update()`, a raw insert, a restore of a deleted row — which lands a blank status the desk

@@ -382,7 +382,7 @@ def catalog_coverage() -> list:
     return out
 
 
-def catalog_asks(status='open'):
+def catalog_asks(status='open', shop_ids=None):
     """The shops' size and colour requests, grouped into one line per thing to file.
 
     A line here is a question a shop already paid for by stocking something the catalogue never
@@ -395,14 +395,19 @@ def catalog_asks(status='open'):
     cannot offer to file "20L" twice under "lita 20" and "20 Litres".
 
     :param status: ``open``, ``answered``, ``refused``, or ``None`` to list every state
+    :param shop_ids: ids to read the asks of, or ``None`` for every shop. The shop's own screen passes
+        this rather than growing a second grouping: a merchant counting asks one way and the lead's
+        desk another is how a shop is told something the lead never said.
     :returns: most-wanted first then oldest, each with ``rowId``, ``rowName``, ``sectionKey``,
-        ``kind``, ``value``, ``shops``, ``shopNames``, ``askIds``, ``askedAt``, ``status``,
-        ``resolvedBy``, ``resolvedAt``, ``note``
+        ``kind``, ``value``, ``spellings``, ``shops``, ``shopIds``, ``shopNames``, ``askIds``,
+        ``askedAt``, ``status``, ``resolvedBy``, ``resolvedAt``, ``note``
     """
     wanted = CatalogEdit.objects.filter(action='requested').select_related(
         'master_product', 'master_product__section')
     if status:
         wanted = wanted.filter(status=status)
+    if shop_ids is not None:
+        wanted = wanted.filter(after__shop__in=[str(shop) for shop in shop_ids])
 
     groups = {}
     for ask in wanted.order_by('created_at'):
@@ -427,17 +432,28 @@ def catalog_asks(status='open'):
             'sectionKey': ask.master_product.section.key if ask.master_product.section_id
             else ask.master_product.niche,
             'kind': kind, 'value': value, 'askIds': [], 'shopNames': [], 'shops': set(),
+            'spellings': [],
             'askedAt': ask.created_at, 'status': ask.status, 'resolvedBy': ask.resolved_by,
             'resolvedAt': ask.resolved_at, 'note': ask.resolution_note,
         })
         group['askIds'].append(str(ask.pk))
         group['shops'].add(str(payload.get('shop') or ''))
+        # Every spelling that folded onto this line, not only the first one: the shop's own screen has
+        # to recognise the chip it is marking, and a rep who typed "lita 60" after asking "60L" has
+        # both on their shelf. Matching on the served value alone would leave one unmarked, and the
+        # alternative — folding again in the browser — is the second definition this table avoids.
+        if value and value not in group['spellings']:
+            group['spellings'].append(value)
         if payload.get('shop_name'):
             group['shopNames'].append(payload['shop_name'])
 
     out = []
     for group in groups.values():
-        group['shops'] = len([shop for shop in group['shops'] if shop]) or 1
+        held = sorted(shop for shop in group['shops'] if shop)
+        # The ids survive the count because the shop's own screen has to know which of its shops asked
+        # before it repeats a lead's words to them; the lead's desk reads the count and ignores this.
+        group['shopIds'] = held
+        group['shops'] = len(held) or 1
         out.append(group)
     return sorted(out, key=lambda group: (-group['shops'], group['askedAt']))
 

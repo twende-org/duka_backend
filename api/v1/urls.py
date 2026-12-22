@@ -10,7 +10,7 @@ from api.v1.views.products import (
     MasterProductSearchView, MasterProductFacetsView,
     CatalogMasterProductViewSet, CatalogSectionListView,
     CatalogCategoryListView, CatalogCategoryDetailView, CatalogEditListView,
-    CatalogAskListView, CatalogAskResolveView,
+    CatalogAskListView, CatalogAskResolveView, CatalogMyAskView,
     CatalogCreditListView, CatalogMyCreditView, CatalogCreditPayView,
     CatalogAiDraftView,
 )
@@ -248,6 +248,9 @@ urlpatterns = [
     # which asked rather than sitting unread in a ledger nobody opens.
     path('catalog/asks/', CatalogAskListView.as_view(), name='catalog-asks'),
     path('catalog/asks/resolve/', CatalogAskResolveView.as_view(), name='catalog-asks-resolve'),
+    # And the same lines read back from the shop that asked them, so a refusal reaches the rep who is
+    # standing at the shelf instead of only the one who happens to tap the same chip again next week.
+    path('catalog/asks/mine/', CatalogMyAskView.as_view(), name='catalog-asks-mine'),
     # Who filed what and what it is worth: a bundle of rows a lead accepted pays 10,000 TZS,
     # and the rows carry their own value, so the count lives in settings rather than here.
     # Paying is platform money, so the board and the payout door answer to the admin one;

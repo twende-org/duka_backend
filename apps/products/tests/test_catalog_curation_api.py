@@ -1617,7 +1617,7 @@ class CatalogAskStateTests(CurationApiTests):
         self.row = catalog('Ndoo litro 20', brand='Dawid', category='Basins', section=self.food,
                            size_options=[{'value': '20L', 'barcode': ''}])
         self.duka, self.duka_branch, self.duka_owner = make_shop('Duka la Ndoo')
-        self.rival, _, _ = make_shop('Duka Pili')
+        self.rival, _, self.rival_owner = make_shop('Duka Pili')
         self.as_health_lead = self.client_for(self.health_lead)
 
     def resolve(self, client, ask_ids, decision, note=''):
@@ -1776,3 +1776,53 @@ class CatalogAskStateTests(CurationApiTests):
             self.duka, self.duka_owner, self.duka_branch,
             [{'master_product': self.row, 'variant': {'size': '60L'}, 'quantity': 1}])[0]
         self.assertEqual(product.tap_requested, [])
+
+    def mine(self, user):
+        return self.client_for(user).get('/api/v1/catalog/asks/mine/').data['asks']
+
+    def test_a_shop_reads_a_refusal_without_tapping_the_chip_again(self):
+        # The tap reply tells only the rep who happens to tap that size again, so a shop that asked,
+        # was refused and moved on never hears. Read from the shop's own side, the lead's sentence
+        # arrives verbatim: a paraphrase at the till would be a second claim to keep true.
+        request = asked(self.row, self.duka, 'lita 60')
+        note = 'Bulk buckets only reach this town by lorry, so we will not file 60L.'
+        self.resolve(self.as_lead, [str(request.pk)], 'refused', note=note)
+        line, = self.mine(self.duka_owner)
+        self.assertEqual([line['value'], line['status'], line['note']], ['lita 60', 'refused', note])
+        self.assertEqual([line['rowId'], line['kind'], line['shopIds']],
+                         [str(self.row.pk), 'size', [str(self.duka.pk)]])
+        self.assertTrue(line['resolvedAt'])
+
+    def test_a_shop_reads_its_own_lines_and_not_a_rivals(self):
+        # Two trades can want one size and get different answers. Shown another shop's "no", this rep
+        # stops asking for a size the platform would file for them in a day.
+        asked(self.row, self.duka, '60L')
+        theirs = asked(self.row, self.rival, '60L')
+        self.resolve(self.as_lead, [str(theirs.pk)], 'refused', note='No bulk buckets upcountry.')
+        lines = self.mine(self.duka_owner)
+        self.assertEqual([line['status'] for line in lines], ['open'])
+        self.assertEqual(lines[0]['shopIds'], [str(self.duka.pk)])
+        refused = self.mine(self.rival_owner)
+        self.assertEqual([line['status'] for line in refused], ['refused'])
+        self.assertEqual(refused[0]['shopIds'], [str(self.rival.pk)])
+
+    def test_one_shop_spelling_one_size_twice_is_still_one_line(self):
+        # Both doors read one grouping, and this is the test that says so: a shop counting its own asks
+        # a second way would see two questions where the lead has one decision, then wait for an
+        # answer that already came.
+        asked(self.row, self.duka, '60L')
+        asked(self.row, self.duka, 'lita 60')
+        self.assertEqual(len(self.mine(self.duka_owner)), 1)
+        line = self.mine(self.duka_owner)[0]
+        # Both spellings come back, because the shop's shelf carries both chips and marking one of
+        # them as declined means marking the size — not one way of typing it.
+        self.assertEqual([line['value'], sorted(line['spellings'])], ['60L', ['60L', 'lita 60']])
+
+    def test_a_shop_that_never_asked_and_a_stranger_get_nothing(self):
+        # Nothing to forge and nothing to leak: the shops come from the caller's own live membership,
+        # so a rep of a duka that never tapped sees an empty list rather than the town's queue.
+        asked(self.row, self.duka, '60L')
+        _, _, outsider = make_shop('Duka la Tatu')
+        self.assertEqual(self.mine(outsider), [])
+        self.assertEqual(self.mine(self.duka_owner)[0]['status'], 'open')
+        self.assertEqual(APIClient().get('/api/v1/catalog/asks/mine/').status_code, 401)

@@ -45,7 +45,7 @@ from apps.core.catalog_policy import (
     can_write_section, curator_section_keys, is_lead, readable_section_keys,
     seconds_to_daily_reset, writes_left_today,
 )
-from apps.shops.models import Branch, Shop
+from apps.shops.models import Branch, Shop, live_membership
 from apps.users.models import User
 from apps.shops.services import ensure_main_branch
 from apps.shops.permissions import ShopScopedQuerysetMixin, assert_shop_access, MANAGEMENT_ROLES
@@ -1142,6 +1142,33 @@ class CatalogAskResolveView(APIView):
                           'are not asks. Reload the queue.'})
         return Response({'resolved': [ask_reply(ask) for ask in closed], 'skipped': skipped,
                          'decision': decision})
+
+
+class CatalogMyAskView(APIView):
+    """``GET /api/v1/catalog/asks/mine/`` — what this shop asked the catalogue, and what came back.
+
+    The tap reply already carries an answer, but only to a rep who taps that same chip again. A shop
+    that asked, got refused, and went on to restock something else never hears, which is how a size
+    the platform will not carry is asked for every week for a year. This door reads the same grouping
+    the lead's desk reads, so the reason shown at the till is the sentence the lead typed rather than
+    a paraphrase of it.
+
+    There is no ``shop`` parameter to forge: the shops come from the caller's own live membership, so
+    a rep serving two shops sees both and each line says which one asked. A customer, an expired rep,
+    and an agent with no membership here get an empty list.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        shops = list(live_membership(request.user).values_list('shop_id', flat=True))
+        return Response({'asks': [{
+            'rowId': group['rowId'], 'rowName': group['rowName'], 'kind': group['kind'],
+            'value': group['value'], 'spellings': group['spellings'], 'status': group['status'],
+            'note': group['note'],
+            'askedAt': group['askedAt'], 'resolvedAt': group['resolvedAt'],
+            'shopIds': group['shopIds'],
+        } for group in catalog_asks(None, shop_ids=shops)]})
 
 
 class CatalogCreditListView(APIView):

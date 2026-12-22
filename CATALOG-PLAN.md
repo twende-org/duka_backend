@@ -196,12 +196,75 @@ both breakages are the claim: removing the fold from the queue's key fails three
 assert one size is one line; removing the ask's state from the writer fails fourteen, because every
 door in this step reads through it — which is exactly why it belongs to the writer and not to callers.
 The migration applies and reverses on a copy of the dev database: dev's one `requested` row arrives
-`open`, its 108 curator rows stay blank, reversing drops all four columns, and re-applying works. Dev
-itself is still unmigrated, with `0035` unapplied beside it — both land in the same deploy.
+`open`, its 108 curator rows stay blank, reversing drops all four columns, and re-applying works. Both
+`0035` and `0036` are applied to the dev file now, which is where step 5 was clicked; production still
+takes them in one deploy.
 
-**Next in WP7.** Step 5 is the screen, which waits until the doors behind it are real; they now are.
-Its gaps are known: nothing yet lists a shop's own asks and answers back to the shop (only the next tap
-returns them), and answering does not file the size — that is WP7's other half, field-shape authoring.
+One thing the hand test proved by accident: a blank `status` is not an open ask. Closing one requires
+`status == 'open'`, so a row that predates the column and was never backfilled reads as open on the desk
+and cannot be answered — the refusal says "somebody answered them first", which is the wrong sentence for
+it. `0036`'s backfill is what keeps that state unreachable in practice, and the dev row landed in it only
+because it was reset by hand.
+
+**Done — the desk answers a shop's ask (step 5).** `CatalogAskDesk` sits above the row table on the
+curator desk and is the first place a shop's question can be *answered* rather than only read. It is a
+lead's door: a typist's call to it answers 403, so the panel renders nothing for them at all, and it
+renders nothing when the ledger is empty in every state. It reads `?status=all` once and splits the
+list by hand, because a desk that fetched per pill hid the answers a lead had already given the moment
+the open queue emptied — which is exactly when they want to check what they said. The three pills carry
+their own counts, so the history is visible before it is tapped.
+
+One line is one thing to file, not one shout: the row, the kind, the folded value and the state it was
+served in. The shop's own spelling survives onto the card — "Camon 40" stays "Camon 40" after the size
+is filed — because that spelling is the evidence the next filing is made from. The actions sit at the
+end of the same line, not under it: open the product, refuse, mark answered. Refusing opens a box whose
+send button stays dead until a reason is typed, and the reason is what the asking shops are shown.
+
+The two guards that fire are the server's, and the desk prints them without paraphrase: marking a line
+answered while the catalogue still has no such size, and a refusal with no reason. Each lands on the
+line it is about rather than in a toast the lead has already scrolled past. "Open the product" hands the
+row to the existing editor, where sizes are already filed, so the desk does not grow a second variant
+editor that could disagree with the first.
+
+`CatalogCoveragePanel` is the same page's scoreboard: the step-2 figures the endpoint served in step 3
+and the frontend had been dropping — rows, stocked, shops, codes, sizes, words filed with the unused
+ones in brackets, asks waiting — one row per vertical, collapsed until opened, and standing on a
+vertical's name switches the desk to it. `unfiled` is counted and its lane texts named, but it is not
+clickable: the picker can list a stray lane (`?niches=`) and cannot list a row with no lane, so the
+panel says what it knows and does not pretend to drill.
+
+The picker's half got honest at the same time. `summary.requested[]` carries `state`, `note`,
+`resolvedBy` and `resolvedAt`, and the tap reply now separates a question still waiting from one already
+decided — before this a rep who stocked a size the platform had refused was told "a lead was told" every
+single week, forever.
+
+What proves it: 188 frontend tests pass across 17 files, 27 of them new — 12 on the desk (a typist never
+fetches, an empty ledger renders nothing, the shop's spelling and its count, one shop not "1 shops", the
+row drill, a refusal needing its reason, a server refusal keeping its line and its sentence, a decided
+line moving under its own pill, a skipped line forcing a re-read, 403 removing the panel, 500 saying so),
+7 on the scoreboard (folded until asked, figures in the columns they belong to, one tap switching
+verticals, the waiting count in the header, the rows no vertical holds, and one vertical not "1 verticals")
+and 8 on the bridge (the served coverage figures, blank keys dropped, the filter names, the shop's own
+value and ask ids surviving the parse, and the resolve body). `tsc` and eslint are clean on the touched files.
+
+Then it was clicked. On the dev file, with `0035`/`0036` applied and a scratch lead granted two verticals:
+the queue printed the one ask a shop had filed weeks earlier; marking it answered before the size existed
+returned the server's own sentence on the line and left the line waiting; the refuse box opened with send
+dead until a reason was typed; a refusal moved the line to its pill with the lead's words and email under
+it and dropped the scoreboard's waiting count in the same breath; opening the product landed on the row's
+own sizes field; filing `Camon 40` there and marking the line answered then closed it for real. Both
+languages and 390 px were walked, and the browser caught three things the tests could not: `1 shops`, a
+Swahili header that read `…kwa kila sehemu  sehemu 12`, and the third action button clipped off a phone.
+All three are fixed — singular copy picked by its own key in both languages, the count carried inside the
+copy so each language puts it where that language puts it, and the actions wrapping inside the card instead
+of past its edge. The dev database was then put back as it was found: the size removed, the ask open
+again, the scratch lead and its ledger rows deleted.
+
+**Next in WP7.** Two known gaps, both small and both honest about being open. Nothing lists a shop's own
+asks back to the shop — only the next tap of that chip returns the answer, so a rep who restocks and never
+taps the chip again is never told. And answering does not file the size: the desk sends the lead to the row
+where sizes are filed, which is the right division of labour, but it is still two steps. Field-shape
+authoring — WP7's other half — is what collapses them.
 
 ## Hazards on the scoreboard (WP7)
 
@@ -287,21 +350,28 @@ Carried here so it is not lost with the app's own context:
 - The product form has to mark the field a refusal was about (`size` or `color`), which the API
   now keys its error by.
 - The off-catalogue size ask needs a confirmation that the lead was told, and needs to not claim
-  the row was changed — an ask changes nothing. The API now answers each entry in
-  `summary.requested[]` with `state` (`open`, `answered`, `refused`) and, for a decided one, the lead's
-  `note`, `resolvedBy` and `resolvedAt`: "we told a lead" is the open state, and the refusal is the
-  moment to show the reason where the rep is standing.
+  the row was changed — an ask changes nothing. Done in step 5: `summary.requested[]`'s `state`
+  (`open`, `answered`, `refused`) decides which words the tap prints, a decided ask shows the lead's own
+  `note`, and only an open one still says a lead was told.
 - The desk needs the ask queue on screen: `GET /api/v1/catalog/asks/` for the lines, and
   `POST /api/v1/catalog/asks/resolve/` with `{askIds, decision, note}` to close one. The refusals this
   door returns are sentences for a human (`Nothing in the catalogue offers "60L" on Ndoo litro 20…`), so
-  the screen has to show them rather than turn them into a generic failure.
+  the screen has to show them rather than turn them into a generic failure. Done in step 5
+  (`CatalogAskDesk`), and the sentences are printed verbatim on the line they belong to.
 - The desk's work list has to read the coverage fields the panel is now served (`rows`, `tapped`,
   `shops`, `coded`, `sized`, `wordsFiled`, `wordsUnused`, `asksOpen`) instead of the two it shows
   today, and say what a lane's shape problem is: 223 rows with 2 tapped is a filing problem, 0 rows
   with 12 words filed is a typing problem, and the merchant's own shelf count is what tells them apart.
+  Done in step 5 as `CatalogCoveragePanel`, folded until opened so it cannot push the filing table off a
+  phone.
 - `unfiled` has to appear as its own node rather than being left out of the tree, and until the picker
   can list a row with no lane, that node can only count them — it has to say so instead of looking
-  like an empty folder.
+  like an empty folder. Half done: the scoreboard counts them and prints the lane texts, and the drill
+  still waits on a `master-products` filter for a blank lane (`?niches=` covers a stray text, nothing
+  covers no text). Dev and production hold zero today, so it cannot be clicked either.
+- The desk's refusals are the server's English sentences, printed unchanged because paraphrasing them
+  would be describing a door the screen does not own. Translating them belongs to the API, not to the
+  panel.
 
 ## How to re-measure
 

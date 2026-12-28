@@ -478,7 +478,7 @@ class VocabularyAndWorkListTests(CurationApiTests):
         self.assertEqual(rows[0]['nameSw'], 'Chakula na Vyakula')
 
         lead_rows = self.as_lead.get('/api/v1/catalog/sections/').data['sections']
-        self.assertEqual(len(lead_rows), 12)
+        self.assertEqual(len(lead_rows), 13)
         by_key = {row['key']: row for row in lead_rows}
         self.assertEqual(by_key['electronics']['canWrite'], True)
         # The lead reads the pharmacy queue to judge it, but does not type into it.

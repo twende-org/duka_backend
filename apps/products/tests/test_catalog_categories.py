@@ -67,14 +67,21 @@ class CatalogCategoryVocabularyTests(TestCase):
         self.assertIn('Chargers & Cables', names)
 
     def test_every_vertical_has_a_menu_of_its_own(self):
-        # A curator must be able to file the second vertical without an admin
-        # inventing words at runtime: twelve shelf names per section, each with
-        # the Swahili label its pill will show.
+        # A curator must be able to file a vertical without an admin inventing words at
+        # runtime: every section opens with a menu, and every word carries the Swahili label
+        # its pill will show.
+        #
+        # The floor used to be twelve per section, which was really a check that 0024 had run.
+        # Beauty is a deliberate four-word vertical now, so the count that must not move is the
+        # total: a word lost in a split leaves a shelf with no row able to name it.
+        total = 0
         for section in CatalogSection.objects.filter(is_active=True):
             with self.subTest(section=section.key):
                 words = list(section.categories.values_list('name', 'name_sw'))
-                self.assertGreaterEqual(len(words), 12)
+                self.assertGreaterEqual(len(words), 4, section.key)
                 self.assertTrue(all(name_sw for _, name_sw in words))
+                total += len(words)
+        self.assertEqual(total, 148)
 
     def test_the_grocer_s_words_are_the_grocer_s_own(self):
         food = CatalogSection.objects.get(key='food')

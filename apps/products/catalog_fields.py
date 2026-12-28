@@ -92,6 +92,14 @@ SECTION_FIELDS = {
         _field('material', 'Nyenzo', 'Material'),
         _field('fits', 'Infaa kwa', 'Fits'),
     ],
+    'beauty': [
+        _field('shade', 'Rangi ya Kibao', 'Shade', hint='e.g. Natural, 3N, Brown'),
+        _field('volume', 'Kiasi', 'Volume', type='measure', unit='ml'),
+        _field('skin_type', 'Aina ya Ngozi', 'Skin type'),
+        _field('hair_type', 'Aina ya Wele', 'Hair type'),
+        # Cosmetic dates expire, and a till cannot discount a jar it never saw a date on.
+        _field('expiry', 'Tarehe ya Mwisho', 'Expiry date', type='date', hint='MM/YYYY'),
+    ],
     'home': [
         _field('size', 'Ukubwa', 'Size'),
         _field('material', 'Nyenzo', 'Material'),

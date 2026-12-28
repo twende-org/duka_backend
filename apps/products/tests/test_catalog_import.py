@@ -304,7 +304,7 @@ class WordsListingTests(SheetCommandTests):
 
     def test_every_section_prints_without_one_named(self):
         listing, _ = self.words('*')
-        self.assertEqual(sum(1 for line in listing.splitlines() if ' — ' in line), 12)
+        self.assertEqual(sum(1 for line in listing.splitlines() if ' — ' in line), 13)
 
     def test_a_section_that_does_not_exist_says_so(self):
         _, error = self.words('hardware')

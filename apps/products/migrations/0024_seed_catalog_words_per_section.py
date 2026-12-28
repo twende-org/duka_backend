@@ -60,11 +60,18 @@ WORDS = {
         ('Bags & Luggage', 'Mikoba na Mizigo'),
         ('Jewelry', 'Vito'),
         ('Watches', 'Saa za Mkononi'),
+        ('Undergarments', 'Nguo za Ndani'),
+    ],
+    # Cosmetics and hair care are their own trade with their own typing team, so they left
+    # fashion's list instead of standing in two verticals at once. The section row itself is
+    # written by 0037: on a database older than that migration this key names nothing and is
+    # skipped, and 0037 files these same words as it creates the vertical. A database that ran
+    # this file while they sat under fashion has them moved, never re-created.
+    'beauty': [
         ('Cosmetics', 'Kosmetiki'),
         ('Hair Care Products', 'Nywele na Bidhaa za Wele'),
         ('Perfumes', 'Manukizu'),
         ('Beauty Tools', 'Vifaa vya Urembo'),
-        ('Undergarments', 'Nguo za Ndani'),
     ],
     'home': [
         ('Furniture', 'Samani'),

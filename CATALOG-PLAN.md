@@ -417,6 +417,7 @@ Carried here so it is not lost with the app's own context:
 ```
 python manage.py audit_catalog_duplicates            # duplicates by identity and by code
 python manage.py audit_catalog_duplicates --coverage # plus verticals, words, and shop shelves
+python manage.py audit_shelf_drift                   # tap share, shop shelves, and shop detail answers
 ```
 
 Readings from the dev database on 2026-12-21, which holds the seeded catalogue plus local hand
@@ -446,3 +447,32 @@ testing rather than production's traffic:
 
 Production was read on 2026-12-20 (222 rows, 2 linked shop products, 0 duplicates). Re-run both
 before WP6 is scheduled, and re-run the production one immediately before this rule is deployed.
+
+### The drift reading, production, 2026-12-29
+
+`audit_shelf_drift` (commit `8b6ab74`) run against production, and the same scan on the dev file for
+comparison. Production is the authority; dev differs by a few field shapes because it carries
+hand-testing words the server does not.
+
+- **562 questions across the filed words, and 0 words carrying their own list.** Every question a
+  typist is served therefore comes from `defaults_for()` in code, not from a lead's authoring — the
+  desk's question editor has been open since the shapes shipped and nobody has filled a list into it.
+  Any claim about what typists are asked is a claim about this file, not about data.
+- **22 of 562 questions (4%) can be tapped.** The mix: text 514, measure 16, choice 15, number 10,
+  date 4, yesno 2, unit 1. Most of that 514 is legitimately typed — a capacity is a number and a
+  model code is a name — but the count says the shapes were only ever written for the verticals that
+  were filled early, so a typist in a later vertical gets boxes for everything.
+- **0 choice questions with an empty option list, and 0 words with no questions at all.** Both read
+  zero today because almost nothing is declared as a choice yet; the moment shapes are authored for a
+  vertical this is the figure to re-read, since an empty picker is the one shape that looks like a tap
+  and is silently a text box.
+- **The shop side has barely begun: 2 shop shelves across 1 of 3 shops**, 0 naming a word no filed
+  word matches, 0 shops holding one word twice, 0 rows with an answer their word never asked for, 0
+  rows whose answers fell behind the master row. Every drift line prints zero.
+
+That last point is the whole argument for ordering, and it is time-sensitive in one direction only:
+a shop's shelf is created from the master row's name *text* with no link to the word, so the repair
+that costs two rows today costs every shop that taps in from now on. Same for tightening what a
+merchant may write into `attributes` — free now because nothing has been written, disruptive later
+because rows would have to be rewritten or excused. The question shapes, by contrast, are code and
+carry no data debt at all; they wait for whoever is next in a vertical.

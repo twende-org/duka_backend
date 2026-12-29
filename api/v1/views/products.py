@@ -34,8 +34,8 @@ from apps.products.services import (
     shelf_twin_note, typed_work, void_catalog_credits,
 )
 from apps.products.selectors import (
-    carried_variants, catalog_asks, catalog_coverage, catalog_facets, search_master_products,
-    unfiled_rows,
+    brand_suggestions, carried_variants, catalog_asks, catalog_coverage, catalog_facets,
+    search_master_products, unfiled_rows,
 )
 # pyrefly: ignore [missing-import]
 from apps.core.permissions import IsCatalogCurator, IsCatalogLead, IsPlatformAdmin
@@ -606,6 +606,23 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
                 or catalog_variant_payload(name, brand, exclude=exclude)),
             'barcode': catalog_clash_payload(catalog_barcode_clash(barcode, exclude=exclude), 'barcode'),
         })
+
+    @action(detail=False, methods=['get'], url_path='brands')
+    def brands(self, request):
+        """Which brands does the catalogue already hold, and how many rows each carries?
+
+        Asked while the brand box is still being typed into, so a typist taps a spelling the book
+        already uses instead of adding a fourth one — the split that shows a shop one maker as three
+        brands holding a third of its products each. Scope comes from the desk's own queryset, which
+        means a curator is offered their verticals' brands and rows a teammate typed this morning but
+        no lead has published yet still count: those are the very rows being duplicated.
+
+        An empty answer is not a refusal, and a listed brand is not a permission slip. A maker
+        nobody has filed stays typable, because brands arrive weekly and a closed list at the only
+        door staff can use would keep a new one out of the catalogue.
+        """
+        typed = ' '.join((request.query_params.get('q') or '').split())
+        return Response({'brands': brand_suggestions(self.get_queryset(), q=typed)})
 
     def _row_to_exclude(self, raw):
         """The row being edited, so a form never reports itself as its own duplicate."""

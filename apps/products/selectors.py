@@ -192,6 +192,64 @@ def catalog_facets(*, shop: Shop = None, niche: str = None, niches: list = None)
     }
 
 
+#: How many brand names one typing of the brand box is answered with: enough to recognise
+#: the maker on screen, few enough that a phone keyboard never hides the field behind it.
+BRAND_SUGGESTION_LIMIT = 8
+
+
+def _spelling_rank(brand: str) -> tuple:
+    """How well one stored spelling deserves to be the name every future row uses.
+
+    Sorting on this is what makes the answer repeatable instead of whatever the database
+    happened to group first: tidy spacing beats a brand saved as ``tecno ``, a name that starts
+    with a capital beats one shouted as ``TECNO``, and the last word is the string itself so two
+    teams asking the same question are offered the same spelling.
+    """
+    return (
+        ' '.join(brand.split()) != brand,
+        not brand[:1].isupper(),
+        brand.isupper() and len(brand) > 2,
+        brand,
+    )
+
+
+def brand_suggestions(rows, q: str = '', limit: int = BRAND_SUGGESTION_LIMIT) -> list:
+    """The brands these rows already carry, most-used first, one entry per maker.
+
+    Grouping folds case and spacing before counting, so a maker typed three ways comes back as
+    one tappable name rather than three near-identical ones, and the spelling offered is the one
+    the most rows already wear — the spelling a shop's brand filter should end up holding. The
+    count travels with the name because ``Tecno 212`` tells a typist something a bare ``Tecno``
+    does not: this maker is already in the book, in that many rows.
+
+    The caller's own queryset decides what is readable. The desk passes its verticals, and a
+    brand nobody in them has filed never appears here.
+    """
+    needle = ' '.join(str(q or '').split()).lower()
+    grouped = rows.exclude(brand='').values('brand').annotate(n=Count('id'))
+    if needle:
+        # Cheap narrowing only: a brand's stored case and spacing cannot be trusted, so the
+        # folded comparison below is what actually decides the answer.
+        grouped = grouped.filter(brand__icontains=needle)
+
+    merged = {}
+    for row in grouped:
+        brand = str(row['brand'] or '')
+        fold = ' '.join(brand.split()).lower()
+        if fold and (not needle or needle in fold):
+            merged.setdefault(fold, []).append((brand, row['n']))
+
+    ranked = [
+        {
+            'brand': min(spellings, key=lambda s: (-s[1], _spelling_rank(s[0])))[0],
+            'count': sum(n for _, n in spellings),
+        }
+        for spellings in merged.values()
+    ]
+    ranked.sort(key=lambda entry: (-entry['count'], entry['brand'].lower()))
+    return ranked[:limit]
+
+
 def _category_labels(products) -> dict:
     """Swahili label for each word the sliced rows carry, keyed lowercase.
 

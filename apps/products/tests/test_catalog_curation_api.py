@@ -1826,3 +1826,54 @@ class CatalogAskStateTests(CurationApiTests):
         self.assertEqual(self.mine(outsider), [])
         self.assertEqual(self.mine(self.duka_owner)[0]['status'], 'open')
         self.assertEqual(APIClient().get('/api/v1/catalog/asks/mine/').status_code, 401)
+
+
+class BrandSuggestionTests(CurationApiTests):
+    """The desk's brand read — one maker per name, and never a list that closes on a new one.
+
+    Tested here rather than only against the helper because the answer is a scoping answer: the
+    rows a typist may see are the rows their vertical holds, published or not, and a read that
+    leaked a second vertical would hand a grocery team a phone brand list and a fourth spelling
+    to match.
+    """
+
+    url = '/api/v1/catalog/master-products/brands/'
+
+    def offered(self, client, q=''):
+        response = client.get(self.url, {'q': q})
+        self.assertEqual(response.status_code, 200)
+        return response.data['brands']
+
+    def test_one_maker_typed_three_ways_arrives_as_one_name(self):
+        catalog('Spark 20', brand='Tecno', section=self.electronics)
+        catalog('Spark 30', brand='TECNO', section=self.electronics)
+        catalog('Spark 40', brand='tecno ', section=self.electronics)
+        catalog('Infinix Hot 40', brand='Infinix', section=self.electronics)
+
+        brands = self.offered(self.as_lead)
+        self.assertEqual([entry['brand'] for entry in brands], ['Tecno', 'Infinix'])
+        # The count is the whole maker, not one spelling of it, and the name offered is the
+        # spelling the most rows already wear — tapping it has to keep the book consistent.
+        self.assertEqual(brands[0]['count'], 3)
+
+    def test_a_brand_is_only_offered_to_the_vertical_that_files_it(self):
+        catalog('Sunco 5L', brand='Sunco', section=self.food)
+        self.assertEqual([entry['brand'] for entry in self.offered(self.as_typist)], ['Sunco'])
+        self.assertEqual(self.offered(self.client_for(self.gadget_typist)), [])
+
+    def test_a_row_no_lead_has_published_yet_still_counts(self):
+        # This is the reason the read cannot reuse the shops' brand filter: the rows a typist
+        # duplicates are the ones a teammate filed an hour ago and a lead has not reached.
+        catalog('Fresh Milk 1L', brand='Pilot Lake', section=self.food,
+                is_active=False, review_status='pending')
+        self.assertEqual([entry['brand'] for entry in self.offered(self.as_typist)], ['Pilot Lake'])
+
+    def test_a_typing_letter_narrows_and_a_stranger_is_refused(self):
+        catalog('Spark 20', brand='Tecno', section=self.electronics)
+        catalog('Tea Leaves', brand='Kericho Gold', section=self.food)
+        self.assertEqual([entry['brand'] for entry in self.offered(self.as_lead, 'tec')],
+                         ['Tecno'])
+        self.assertEqual(self.offered(self.as_lead, 'zzz'), [])
+        self.assertEqual(
+            self.client_for(self.merchant).get(self.url).status_code, 403)
+

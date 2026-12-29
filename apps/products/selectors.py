@@ -4,7 +4,7 @@ from django.db.models.functions import Coalesce, Length, Trim
 # pyrefly: ignore [missing-import]
 from apps.core.search import SearchField, search_queryset
 # pyrefly: ignore [missing-import]
-from apps.products.catalog_fields import variant_key_part
+from apps.products.catalog_fields import clean_variant_options, variant_key_part
 # pyrefly: ignore [missing-import]
 from apps.products.models import (
     CatalogCategory, CatalogEdit, CatalogSection, MasterProduct, Product,
@@ -213,40 +213,105 @@ def _spelling_rank(brand: str) -> tuple:
     )
 
 
-def brand_suggestions(rows, q: str = '', limit: int = BRAND_SUGGESTION_LIMIT) -> list:
-    """The brands these rows already carry, most-used first, one entry per maker.
+def _text_suggestions(rows, column: str, q: str, limit: int, key: str) -> list:
+    """One tappable entry per value a text column holds, most-used first.
 
-    Grouping folds case and spacing before counting, so a maker typed three ways comes back as
-    one tappable name rather than three near-identical ones, and the spelling offered is the one
-    the most rows already wear — the spelling a shop's brand filter should end up holding. The
-    count travels with the name because ``Tecno 212`` tells a typist something a bare ``Tecno``
-    does not: this maker is already in the book, in that many rows.
+    Grouping folds case and spacing before counting, so a value typed three ways comes back as one
+    name rather than three near-identical ones, and the wording offered is the one the most rows
+    already wear — tapping it is what keeps the book on a single spelling. The count travels with the
+    value because ``Tecno 212`` tells a typist something a bare ``Tecno`` does not: this is already in
+    the catalogue, in that many rows.
 
-    The caller's own queryset decides what is readable. The desk passes its verticals, and a
-    brand nobody in them has filed never appears here.
+    The caller's own queryset decides what is readable, so a curator is offered the values their
+    verticals hold and nothing else.
     """
     needle = ' '.join(str(q or '').split()).lower()
-    grouped = rows.exclude(brand='').values('brand').annotate(n=Count('id'))
+    grouped = rows.exclude(**{column: ''}).values(column).annotate(n=Count('id'))
     if needle:
-        # Cheap narrowing only: a brand's stored case and spacing cannot be trusted, so the
-        # folded comparison below is what actually decides the answer.
-        grouped = grouped.filter(brand__icontains=needle)
+        # Cheap narrowing only: a value's stored case and spacing cannot be trusted, so the folded
+        # comparison below is what actually decides the answer.
+        grouped = grouped.filter(**{f'{column}__icontains': needle})
 
     merged = {}
     for row in grouped:
-        brand = str(row['brand'] or '')
-        fold = ' '.join(brand.split()).lower()
+        text = str(row[column] or '')
+        fold = ' '.join(text.split()).lower()
         if fold and (not needle or needle in fold):
-            merged.setdefault(fold, []).append((brand, row['n']))
+            merged.setdefault(fold, []).append((text, row['n']))
 
     ranked = [
         {
-            'brand': min(spellings, key=lambda s: (-s[1], _spelling_rank(s[0])))[0],
+            key: min(spellings, key=lambda s: (-s[1], _spelling_rank(s[0])))[0],
             'count': sum(n for _, n in spellings),
         }
         for spellings in merged.values()
     ]
-    ranked.sort(key=lambda entry: (-entry['count'], entry['brand'].lower()))
+    ranked.sort(key=lambda entry: (-entry['count'], entry[key].lower()))
+    return ranked[:limit]
+
+
+def brand_suggestions(rows, q: str = '', limit: int = BRAND_SUGGESTION_LIMIT) -> list:
+    """The brands these rows already carry, one entry per maker.
+
+    A brand nobody has filed stays typable rather than becoming untypeable: makers arrive weekly, and
+    a closed list at the only door staff can reach would keep a new one out of the catalogue entirely.
+    """
+    return _text_suggestions(rows, 'brand', q, limit, 'brand')
+
+
+#: A warranty is a short promise, so four is enough to cover what a vertical nearly always means
+#: while still leaving room for the box a typist needs for the fifth case.
+WARRANTY_SUGGESTION_LIMIT = 4
+
+
+def warranty_suggestions(rows, q: str = '', limit: int = WARRANTY_SUGGESTION_LIMIT) -> list:
+    """The warranties these rows already promise, most-used first.
+
+    Worth a tap for the same reason a brand is, and for one reason a brand does not have: production
+    holds ``12 months warranty`` 148 times and ``1 year warranty`` 15 times, which is one promise
+    written two ways. Tapping the wording the book already uses stops a typist adding a third way to
+    say it, and the free box beside the taps stays open because a row's guarantee is the merchant's
+    to decide.
+    """
+    return _text_suggestions(rows, 'default_warranty', q, limit, 'warranty')
+
+
+#: Sizes offered to a tap are a shortlist, not a menu: six pills fit above a phone keyboard and
+#: the typist's own new value still has a box to go in.
+VARIANT_SUGGESTION_LIMIT = 6
+
+
+def variant_suggestions(rows, kind: str = 'size', q: str = '',
+                        limit: int = VARIANT_SUGGESTION_LIMIT) -> list:
+    """The sizes (or colours) these rows already come in, most-used first, one entry per bucket.
+
+    Sizes are not a column that can be grouped in SQL: they live inside each row's JSON list
+    beside the code printed on that size's box, so this walks the rows. That is the honest cost of
+    the shape, and it is cheap at a few hundred rows per vertical and will need a side table long
+    before it needs an apology — the scan is bounded by the caller's queryset, not by the table.
+
+    Folding runs through :func:`variant_key_part`, the same fold the shelf's uniqueness rule uses,
+    so ``20L`` and ``20 litres`` come back as one pill rather than two. The tie-break is not
+    :func:`_spelling_rank`'s: a size is mostly digits and a unit, so ``20L`` being all-caps is normal
+    rather than shouting, and the shorter spelling is the one a shelf can show.
+    """
+    column = 'colour_options' if str(kind).lower().startswith('colour') else 'size_options'
+    needle = variant_key_part(q)
+    merged = {}
+    for raw in rows.values_list(column, flat=True).iterator(chunk_size=500):
+        for entry in clean_variant_options(raw):
+            value = entry['value']
+            fold = variant_key_part(value)
+            if not fold or (needle and needle not in fold):
+                continue
+            merged.setdefault(fold, []).append(value)
+
+    ranked = [
+        {'value': sorted(spellings, key=lambda s: (-spellings.count(s), len(s), s.lower()))[0],
+         'count': len(spellings)}
+        for spellings in merged.values()
+    ]
+    ranked.sort(key=lambda entry: (-entry['count'], entry['value'].lower()))
     return ranked[:limit]
 
 

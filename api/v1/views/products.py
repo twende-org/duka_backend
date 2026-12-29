@@ -35,7 +35,7 @@ from apps.products.services import (
 )
 from apps.products.selectors import (
     brand_suggestions, carried_variants, catalog_asks, catalog_coverage, catalog_facets,
-    search_master_products, unfiled_rows,
+    search_master_products, unfiled_rows, variant_suggestions, warranty_suggestions,
 )
 # pyrefly: ignore [missing-import]
 from apps.core.permissions import IsCatalogCurator, IsCatalogLead, IsPlatformAdmin
@@ -431,6 +431,11 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
     throttle_scope = 'catalog_write'
     http_method_names = ['get', 'post', 'patch', 'delete', 'head', 'options']
     REVIEW_ACTIONS = ('publish', 'reject', 'restore')
+    # Reads that answer "what does the catalogue already hold in this column". The letters typed belong
+    # to the box being filled, not to the rows the desk lists, so the list's own search narrowing must
+    # not run on them: a size lives inside a row's JSON list, where no name search can find it, and
+    # applying the filter would answer "no such size filed" about a row that files it.
+    SUGGESTION_ACTIONS = ('brands', 'variants', 'warranties')
 
     def get_permissions(self):
         if self.action in self.REVIEW_ACTIONS:
@@ -474,7 +479,8 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
         mine = first_param(params, 'mine')
         if mine and str(mine).lower() in LOW_STOCK_TRUTHY:
             rows = rows.filter(submitted_by=str(user.pk))
-        search = (params.get('search') or params.get('q') or '').strip()
+        search = '' if self.action in self.SUGGESTION_ACTIONS else (
+            params.get('search') or params.get('q') or '').strip()
         if search:
             found = (Q(name__icontains=search) | Q(brand__icontains=search)
                      | Q(barcode__icontains=search))
@@ -623,6 +629,40 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
         """
         typed = ' '.join((request.query_params.get('q') or '').split())
         return Response({'brands': brand_suggestions(self.get_queryset(), q=typed)})
+
+    @action(detail=False, methods=['get'], url_path='variants')
+    def variants(self, request):
+        """Which sizes (or colours) does the catalogue already file in this vertical?
+
+        Asked while the size box is still being typed into, so a typist taps ``30L`` instead of
+        adding a fourth spelling of the same bucket — and a bucket written four ways is four shelves
+        in every shop that tapped the row in. ``kind`` is ``size`` or ``colour``; scope is the desk's
+        own queryset, so a vertical's previously-typed sizes answer even before a lead publishes them.
+
+        A size nobody has filed stays typable, exactly as with brands: sizes arrive with stock, and a
+        closed list would keep a new one out of the catalogue.
+        """
+        kind = (request.query_params.get('kind') or 'size').strip().lower()
+        kind = 'colour' if kind.startswith('colour') or kind.startswith('color') else 'size'
+        typed = ' '.join((request.query_params.get('q') or '').split())
+        return Response({
+            'kind': kind,
+            'variants': variant_suggestions(self.get_queryset(), kind=kind, q=typed),
+        })
+
+    @action(detail=False, methods=['get'], url_path='warranties')
+    def warranties(self, request):
+        """Which warranties does the catalogue already promise in this vertical?
+
+        The same read as ``brands``, on the warranty column: the wording most rows already wear, so a
+        typist taps ``12 months warranty`` instead of adding ``1 year warranty`` as a second way to say
+        it. Scope is the desk's own queryset, so a teammate's unpublished rows count too.
+
+        Four at most, and the box next to them stays typeable — a guarantee nobody has filed yet is
+        still a guarantee a row can carry.
+        """
+        typed = ' '.join((request.query_params.get('q') or '').split())
+        return Response({'warranties': warranty_suggestions(self.get_queryset(), q=typed)})
 
     def _row_to_exclude(self, raw):
         """The row being edited, so a form never reports itself as its own duplicate."""

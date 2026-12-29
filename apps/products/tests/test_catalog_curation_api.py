@@ -1877,3 +1877,112 @@ class BrandSuggestionTests(CurationApiTests):
         self.assertEqual(
             self.client_for(self.merchant).get(self.url).status_code, 403)
 
+class SizeSuggestionTests(CurationApiTests):
+    """The desk's size read — one pill per bucket, and a size nobody filed stays typeable.
+
+    The pills are the only thing between a typist and a fifth spelling of one bucket, and a bucket
+    written five ways is five stock lines in every shop that tapped the row in. Tested through the
+    route because the answer is a scoping answer: the rows a typist may copy are the rows their own
+    vertical holds, published or not.
+    """
+
+    url = '/api/v1/catalog/master-products/variants/'
+
+    def offered(self, client, kind='size', q=''):
+        response = client.get(self.url, {'kind': kind, 'q': q})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['kind'], kind)
+        return response.data['variants']
+
+    def test_the_size_most_rows_carry_is_offered_first(self):
+        catalog('Ndoo 20L', section=self.food,
+                size_options=[{'value': '20L'}, {'value': '50L'}])
+        catalog('Ndoo 20L twin', section=self.food, size_options=[{'value': '20L'}])
+
+        sizes = self.offered(self.as_typist)
+        self.assertEqual([entry['value'] for entry in sizes], ['20L', '50L'])
+        self.assertEqual(sizes[0]['count'], 2)
+
+    def test_a_bucket_written_two_ways_arrives_as_one_pill(self):
+        # ``20 litres`` and ``20L`` fold to one key, which is what the shelf's uniqueness rule already
+        # compares on. A pill list that disagreed with that fold would offer the duplicate it exists
+        # to prevent, and the shorter spelling is the one a shelf can show.
+        catalog('Ndoo A', section=self.food, size_options=[{'value': '20 litres'}])
+        catalog('Ndoo B', section=self.food, size_options=[{'value': '20L'}])
+        self.assertEqual(self.offered(self.as_typist), [{'value': '20L', 'count': 2}])
+
+    def test_a_colour_answer_reads_the_colour_column(self):
+        catalog('Ndoo A', section=self.food, colour_options=[{'value': 'Blue'}])
+        catalog('Ndoo B', section=self.food, size_options=[{'value': '30L'}])
+        self.assertEqual(self.offered(self.as_typist, 'colour'), [{'value': 'Blue', 'count': 1}])
+
+    def test_a_size_no_lead_has_published_yet_still_counts(self):
+        # The rows a typist duplicates are the ones a teammate filed this morning, not the ones a
+        # lead has reached — so this read cannot reuse the shops' published-only filter.
+        catalog('New Drum', section=self.food, size_options=[{'value': '200L'}],
+                is_active=False, review_status='pending')
+        self.assertEqual([entry['value'] for entry in self.offered(self.as_typist)], ['200L'])
+
+    def test_a_typing_letter_narrows_and_another_vertical_stays_private(self):
+        catalog('Ndoo A', section=self.food, size_options=[{'value': '20L'}, {'value': '60L'}])
+        catalog('Fridge 9 cubic feet', section=self.electronics,
+                size_options=[{'value': '9 cubic feet'}])
+        self.assertEqual([entry['value'] for entry in self.offered(self.as_typist, q='6')], ['60L'])
+        self.assertEqual(
+            [entry['value'] for entry in self.offered(self.client_for(self.gadget_typist))],
+            ['9 cubic feet'])
+
+    def test_a_size_the_vertical_never_filed_is_offered_as_nothing(self):
+        # Empty is an answer, not a failure: a new vertical still gets its box to type into.
+        self.assertEqual(self.offered(self.as_typist), [])
+        self.assertEqual(self.client_for(self.merchant).get(self.url).status_code, 403)
+
+
+class WarrantySuggestionTests(CurationApiTests):
+    """The desk's warranty read, and the one duplication it cannot fold away yet.
+
+    Production holds ``12 months warranty`` 148 times and ``1 year warranty`` 15 — one promise written
+    two ways. Offering the wording the most rows already wear is what stops a third way arriving;
+    merging the two spellings into one is a later decision about which wording the book adopts, and
+    this test pins that the merge has not happened quietly here.
+    """
+
+    url = '/api/v1/catalog/master-products/warranties/'
+
+    def offered(self, client, q=''):
+        response = client.get(self.url, {'q': q})
+        self.assertEqual(response.status_code, 200)
+        return response.data['warranties']
+
+    def test_a_warranty_written_two_ways_arrives_as_one_tap(self):
+        catalog('Spark 20', section=self.electronics, default_warranty='12 months warranty')
+        catalog('Spark 30', section=self.electronics, default_warranty='12 MONTHS  warranty')
+        catalog('Spark 40', section=self.electronics, default_warranty='12 months warranty')
+
+        warranties = self.offered(self.as_lead)
+        self.assertEqual(warranties, [{'warranty': '12 months warranty', 'count': 3}])
+
+    def test_two_wordings_for_the_same_length_stay_two_taps_for_now(self):
+        catalog('Spark 20', section=self.electronics, default_warranty='12 months warranty')
+        catalog('Spark 30', section=self.electronics, default_warranty='1 year warranty')
+        self.assertEqual(
+            [entry['warranty'] for entry in self.offered(self.as_lead)],
+            ['1 year warranty', '12 months warranty'])
+
+    def test_a_row_promising_nothing_is_not_offered_as_a_warranty(self):
+        catalog('Spark 20', section=self.electronics, default_warranty='')
+        catalog('Ndoo 20L', section=self.food, default_warranty='6 months warranty')
+        self.assertEqual(self.offered(self.client_for(self.gadget_typist)), [])
+        self.assertEqual([entry['warranty'] for entry in self.offered(self.as_typist)],
+                         ['6 months warranty'])
+
+    def test_a_long_tail_is_cut_at_four_most_used_first(self):
+        for count, wording in ((4, '12 months warranty'), (3, '6 months warranty'),
+                               (2, '3 months warranty'), (2, '24 months warranty'),
+                               (1, '1 month warranty')):
+            for index in range(count):
+                catalog(f'Spark {wording} {index}', section=self.electronics,
+                        default_warranty=wording)
+        self.assertEqual([entry['warranty'] for entry in self.offered(self.as_lead)],
+                         ['12 months warranty', '6 months warranty', '24 months warranty',
+                          '3 months warranty'])

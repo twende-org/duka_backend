@@ -11,6 +11,7 @@ from django.core.management import call_command
 from django.test import TestCase
 from rest_framework.test import APIClient
 
+from apps.products.admin import CatalogSectionAdmin
 from apps.products.catalog_fields import defaults_for
 from apps.products.models import CatalogSection, MasterProduct
 from apps.products.selectors import catalog_lanes_for_shop, search_master_products
@@ -27,6 +28,19 @@ class CatalogSectionTests(TestCase):
     def test_sections_are_named_for_the_people_filling_them(self):
         self.assertEqual(
             CatalogSection.objects.get(key='electronics').name_sw, 'Elektroniki na Teknolojia')
+
+    def test_the_admin_speaks_the_desk_s_name_for_a_vertical(self):
+        """A curator hires against ``name``, so every staff surface has to lead with it.
+
+        The merchant's pill reads ``name_sw``, which is why both columns stay visible — but the
+        word a person clicks, groups a dropdown under and reads in a log entry is the one that
+        says what belongs inside the shelf. When the admin leads with the pill instead, the same
+        vertical has two names and the one they were hired for is the one that goes missing.
+        """
+        electronics = CatalogSection.objects.get(key='electronics')
+        self.assertEqual(str(electronics), electronics.name)
+        self.assertEqual(CatalogSectionAdmin.list_display[0], 'name')
+        self.assertIn('name_sw', CatalogSectionAdmin.list_display)
 
     def test_each_section_names_the_shop_categories_it_serves(self):
         # A section with no ids could never match a shop.

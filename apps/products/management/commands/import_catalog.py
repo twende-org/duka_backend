@@ -186,7 +186,7 @@ class Command(BaseCommand):
             pairs = [f'{word.name}' + (f' [{word.name_sw}]' if word.name_sw else '') for word in words]
             self.stdout.write('')
             self.stdout.write(self.style.MIGRATE_HEADING(
-                f'{section.key} — {section.name_sw or section.name}'))
+                f'{section.key} — {section}'))
             self.stdout.write('  ' + ('   '.join(pairs) if pairs
                                       else '(no word listed yet — a lead adds these first)'))
         self.stdout.write('')

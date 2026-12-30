@@ -298,7 +298,7 @@ class WordsListingTests(SheetCommandTests):
     def test_it_prints_the_words_with_their_swahili_labels(self):
         listing, error = self.words()
         self.assertIsNone(error)
-        self.assertIn('food — Chakula na Vyakula', listing)
+        self.assertIn('food — Food & Groceries', listing)
         self.assertIn('Cooking Oil [Mafuta ya Kupikia]', listing)
         self.assertNotIn('Smartphones', listing)
 

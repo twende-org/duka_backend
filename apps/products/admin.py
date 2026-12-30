@@ -22,7 +22,7 @@ class CatalogSectionAdmin(admin.ModelAdmin):
     whose shops still fall back to the whole catalogue in the picker.
     """
 
-    list_display = ('name_sw', 'name', 'key', 'products_in_section', 'categories_in_section',
+    list_display = ('name', 'name_sw', 'key', 'products_in_section', 'categories_in_section',
                     'is_active', 'sort_order')
     search_fields = ('name', 'name_sw', 'key')
     readonly_fields = ('created_at', 'updated_at')
@@ -103,7 +103,7 @@ class MasterProductAdminForm(forms.ModelForm):
         for category in categories:
             grouped.setdefault(str(category.section_id), []).append((str(category.pk), category.label()))
         self.fields['catalog_category'].choices = [('', '— pick a category —')] + [
-            (f'{section.name_sw or section.name}', grouped[str(section.pk)])
+            (str(section), grouped[str(section.pk)])
             for section in CatalogSection.objects.filter(is_active=True)
             if str(section.pk) in grouped
         ]

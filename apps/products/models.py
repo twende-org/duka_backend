@@ -80,7 +80,9 @@ class CatalogSection(CoreModel):
         verbose_name_plural = 'catalogue sections'
 
     def __str__(self):
-        return self.name_sw or self.name
+        # English first, the way the curator's desk names it: ``name`` is the word for someone
+        # deciding where a product belongs, ``name_sw`` is the merchant's pill.
+        return self.name or self.name_sw
 
 
 class CatalogCategory(CoreModel):

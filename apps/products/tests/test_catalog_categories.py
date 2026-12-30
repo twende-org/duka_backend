@@ -191,16 +191,20 @@ class MasterProductCategoryFormTests(TestCase):
         self.assertIsNone(form.initial.get('catalog_category'))
         self.assertEqual(MasterProduct.objects.filter(pk=stray.pk).count(), 1)
 
-    def test_the_menu_is_grouped_under_the_swahili_section_name(self):
+    def test_the_menu_groups_words_under_the_desk_s_name_for_the_vertical(self):
+        """The optgroup is a vertical's name on a staff surface, so it reads the way the desk
+        reads it. The words inside stay on their pill labels — those are what a merchant sees.
+        """
         form = form_for(self.data)
         group_labels = {
             label for label, options in form.fields['catalog_category'].choices
             if isinstance(options, list)
         }
-        self.assertIn('Elektroniki na Teknolojia', group_labels)
+        self.assertIn('Electronics & Phones', group_labels)
         # Every vertical has words now, so a food curator's section is selectable
         # on the same page a phones curator uses.
-        self.assertIn('Chakula na Vyakula', group_labels)
+        self.assertIn('Food & Groceries', group_labels)
+        self.assertNotIn('Elektroniki na Teknolojia', group_labels)
 
     def test_a_pill_word_carries_its_swahili_label_into_the_menu(self):
         # The dropdown shows the label people read, not the English key that lands

@@ -606,6 +606,38 @@ def catalog_identity(brand, name) -> str:
     return ' '.join(sorted(fold_measures(f'{brand or ""} {name or ""}').split()))
 
 
+def catalog_brand_key(name) -> str:
+    """One maker folded to the one spelling its Brand row is keyed on.
+
+    The same folding :func:`catalog_identity` runs, with the product's own name taken out of it:
+    case, spacing, a measure written two ways and the words typed in the wrong order all describe
+    one company, and a Brand table that keyed on the typist's exact typing would hold "BOSCH "
+    beside "Bosch" and teach the desk nothing the free-text column was not already doing. The
+    words are sorted for the same reason the identity sorts them — a maker's name retyped as
+    "Bata GS" is still GS Bata.
+
+    A hyphen is left exactly as typed, the way :func:`catalog_code_key` leaves a leading zero
+    alone: "TP-Link" and "TP Link" are two keys here, because the mark's own punctuation is the
+    manufacturer's choice and folding it away would merge makers that differ only by it.
+
+    It lives here rather than in ``services`` for the reason :func:`catalog_identity` gives:
+    ``Brand`` stores the answer in its own indexed column, and a model cannot import the service
+    layer that imports it.
+    """
+    return ' '.join(sorted(fold_measures(name).split()))
+
+
+def fitment_key(name) -> str:
+    """A fitment name folded to the one spelling one target row answers for.
+
+    Deliberately :func:`catalog_brand_key` and not a second copy of it: "Hiace 2.8", "2.8 Hiace" and
+    "hiace  2.8L" are one van's engine, and the day this fold and the maker fold drift apart is the
+    day a curator merges by hand what a rule was supposed to catch. One rule, two readable names at
+    the places that use it.
+    """
+    return catalog_brand_key(name)
+
+
 def catalog_code_key(code) -> str:
     """A product code folded to the one spelling a scan arrives as.
 
@@ -668,6 +700,17 @@ def option_shape(text) -> str:
     if not any(char.isdigit() for char in folded):
         return ''
     return ''.join('#' if char.isdigit() else 'a' if char.isalpha() else '?' for char in folded)
+
+
+#: The size words a whole vertical legitimately shares: ``XL`` is ``XL`` on every shirt, and a backfill
+#: that reported it as a suspected model would teach a curator to ignore the list. Kept as short as
+#: :data:`COLOUR_WORDS` for the same reason — a word this table does not know stays under review rather
+#: than being waved through by a guess.
+SIZE_WORDS = {
+    'xs', 's', 'sm', 'small', 'm', 'med', 'medium', 'l', 'lg', 'large', 'xl', 'xxl', 'xxxl', '2xl', '3xl',
+    '4xl', '5xl', 'std', 'standard', 'regular', 'one', 'onesize', 'free', 'uni', 'universal', 'kids',
+    'child', 'children', 'adult', 'baby', 'men', 'women', 'ladies', 'junior', 'half', 'full',
+}
 
 
 def normalize_condition(value) -> str:
@@ -898,6 +941,23 @@ def variant_key_part(value) -> str:
     return fold_measures(value).lower()
 
 
+#: What a desk line asks for, and the fold that decides whether two shoutings are one request. A size
+#: is folded by the shelf's own rule, because the thing to file is a bucket; a maker and a model are
+#: folded by the vocabulary's rule, because "GS Bata" and "Bata GS" are one company and "Hiace 2.8" and
+#: "2.8 Hiace" are one engine. Two people typing the same thing in a different order must reach one line,
+#: or the desk shows two jobs and files one twice.
+ASK_FOLDS = {
+    'brand': catalog_brand_key,
+    'fitment': fitment_key,
+}
+
+
+def ask_fold(kind, value) -> str:
+    """The key one ask is deduped and grouped on, chosen by what was asked for."""
+    fold = ASK_FOLDS.get(kind)
+    return fold(value) if fold else variant_key_part(value)
+
+
 def code_entries_for(barcode, size_options, colour_options) -> list:
     """``[(code, scope, option_value)]`` for every code printed on a row's boxes.
 
@@ -910,6 +970,32 @@ def code_entries_for(barcode, size_options, colour_options) -> list:
     return ([(barcode, 'row', '')]
             + [(opt['barcode'], 'size', opt['value']) for opt in sizes]
             + [(opt['barcode'], 'colour', opt['value']) for opt in colours])
+
+
+#: What a variant row can be filed as. ``size`` and ``colour`` are the two lists a desk edits today;
+#: the other three are here so a phone's ``128GB`` or a can's ``5L`` can be filed as its own dimension
+#: later without a migration inventing a type nobody declared. Nothing guesses between them: a value
+#: from the size list is a ``size``, whoever typed it.
+VARIANT_TYPES = ('size', 'colour', 'storage', 'capacity', 'other')
+
+#: ``variant_key_part`` widens a value rather than shortening it — "20L" folds to "20litre" — so the
+#: stored key needs more room than the word it folds, the way ``FitmentTarget.name_key`` does.
+VARIANT_KEY_MAX = 120
+
+
+def variant_entries_for(size_options, colour_options) -> list:
+    """``[(type, value, value_key, barcode)]`` for every option a row offers, sizes first.
+
+    One builder, for the reason :func:`code_entries_for` gives: the save that mirrors the JSON, the
+    command that seeds the table and the audit that compares the two have to count the same buckets.
+    Duplicates are already folded away upstream — ``clean_variant_options`` keeps one entry per folded
+    spelling — so one option in, one variant out.
+    """
+    out = []
+    for kind, raw in (('size', size_options), ('colour', colour_options)):
+        for option in clean_variant_options(raw):
+            out.append((kind, option['value'], variant_key_part(option['value']), option['barcode']))
+    return out
 
 
 def variant_lists(row) -> tuple:

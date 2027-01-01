@@ -8,7 +8,9 @@ from apps.shops.models import Shop, Branch
 # pyrefly: ignore [missing-import]
 from apps.core.models import CoreModel
 from .catalog_fields import (
-    catalog_code_key, catalog_identity, code_entries_for, variant_key_part,
+    catalog_brand_key, catalog_code_key, catalog_identity, code_entries_for, fitment_key,
+    variant_entries_for, variant_key_part, VARIANT_BARCODE_MAX, VARIANT_KEY_MAX, VARIANT_TYPES,
+    VARIANT_VALUE_MAX,
 )
 
 class Category(CoreModel):
@@ -153,6 +155,130 @@ class CatalogCategory(CoreModel):
             )})
 
 
+class FitmentTarget(CoreModel):
+    """What a product fits, filed as a tree instead of hidden inside a size list.
+
+    Today the answer to "which bike is this brake shoe for" is written wherever a typist could put
+    it. The rehearsal database holds 26 size entries that are not sizes at all, under 14 distinct
+    model names: Masuma files ``Hiace``, ``Prado`` and ``Canter`` in ``size_options`` beside what a
+    bucket would hold, and TVS files ``Boxer``, ``Super Series`` and ``Ax100`` the same way. Nothing
+    else carries a fit — no product name and no attribute answer names a model — so today the
+    question cannot be asked in reverse: show me every part for a Toyota Hiace, because no row says
+    Hiace anywhere a query can look. A size list is also the wrong home for it: a shelf cannot carry
+    both a bucket size and a vehicle, so a merchant tapping the row gets a picker of half-sizes and
+    half-bikes.
+
+    One table covers every vertical rather than vehicles alone, because the shape is the same once
+    the words change: a phone case answers to ``Samsung`` then ``Galaxy A15``, a fertiliser to a crop.
+    ``target_type`` names what a row is so a make and a model of the same spelling stay tellable
+    apart, and a curator picks the parent rather than typing a path.
+
+    A child belongs to its parent outright: ``Boxer`` without ``Bajaj`` answers for nothing and would
+    read as a second, different Boxer, so deleting a make deletes what hangs under it. Uniqueness is
+    per parent, which is what lets ``GL`` exist as a model under two makes without either being
+    refused.
+    """
+
+    TYPE_CHOICES = (
+        ('make', 'Make'),
+        ('model', 'Model'),
+        ('engine', 'Engine'),
+        ('device', 'Device'),
+        ('other', 'Other'),
+    )
+
+    # The vertical this tree serves. Nullable because a maker spans lanes — Toyota's parts and a
+    # Toyota forklift's service are the same make in two shelves — and SET_NULL so switching a
+    # lane off cannot delete the fitment list its shops rely on.
+    section = models.ForeignKey(
+        CatalogSection, on_delete=models.SET_NULL, null=True, blank=True, related_name='fitment_targets',
+    )
+    parent = models.ForeignKey(
+        'self', on_delete=models.CASCADE, null=True, blank=True, related_name='children',
+    )
+    target_type = models.CharField(max_length=8, choices=TYPE_CHOICES, default='other')
+    name = models.CharField(max_length=120)
+    # ``fitment_key(name)`` written down, the way ``identity_key`` is: uniqueness is then a database
+    # rule an index answers, not a read-then-write two curators a second apart both pass. Longer than
+    # ``name`` because the fold rewrites units, which can add a character.
+    name_key = models.CharField(max_length=240, db_index=True)
+    is_active = models.BooleanField(default=True)
+    sort_order = models.IntegerField(default=0)
+
+    class Meta:
+        ordering = ['sort_order', 'name']
+        verbose_name = 'fitment target'
+        verbose_name_plural = 'fitment targets'
+        constraints = [
+            # Postgres and SQLite both treat a NULL parent as distinct, so a bare constraint over
+            # (parent, type, key) would allow "Bajaj" filed twice at the top of the tree — which is
+            # exactly the duplication this table exists to end. Roots get their own rule.
+            models.UniqueConstraint(
+                fields=['parent', 'target_type', 'name_key'], name='uniq_fitment_child_per_parent'),
+            models.UniqueConstraint(
+                fields=['target_type', 'name_key'], condition=Q(parent__isnull=True),
+                name='uniq_fitment_root_per_type'),
+        ]
+
+    def save(self, *args, **kwargs):
+        # Collapsed rather than kept as typed, which is the opposite of what ``MasterProduct.brand``
+        # does and for a reason: nothing reads this column yet, the admin is its only writer, and a
+        # name carrying stray spaces is shown in full wherever a curator picks a parent — so the
+        # untidy spelling would be taught to everyone who touches the tree.
+        self.name = ' '.join(str(self.name or '').split())
+        self.name_key = fitment_key(self.name)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f'{self.parent.name} {self.name}'.strip() if self.parent_id else self.name
+
+
+class Brand(CoreModel):
+    """Who makes the product, filed once instead of typed onto every row.
+
+    ``MasterProduct.brand`` is free text, so a mistyped maker is a new maker: the brand a curator
+    sees suggested, the count standing on a shelf and any filter by maker all split across
+    spellings of one company. This table holds each maker once and answers for it under one folded
+    key. ``brand`` keeps its text — every reader of it, from tap-to-add to the importer, goes on
+    working untouched — and ``brand_ref`` is the link that grows behind it.
+
+    Rows land here through ``backfill_brands`` and the admin page, never as a side effect of
+    filing a product: a maker nobody checked would put "N/A" and "Universal" on the shelf as
+    companies, which is the repetition this table exists to end.
+    """
+
+    TYPE_CHOICES = (
+        ('genuine', 'Genuine'),
+        ('aftermarket', 'Aftermarket'),
+        ('copy', 'Copy'),
+        ('universal', 'Universal'),
+        ('unbranded', 'Unbranded'),
+    )
+
+    # What a person reads and types; the spelling the backfill picked is the one most rows used.
+    name = models.CharField(max_length=100)
+    # ``catalog_brand_key(name)`` written down, the way ``identity_key`` is. Uniqueness is then a
+    # database rule on an indexed column rather than a read-then-write two typists a second apart
+    # both pass. Longer than ``name`` because the fold rewrites units, which can add a character.
+    name_key = models.CharField(max_length=200, unique=True)
+    # Whether the box carries the maker's own name. Defaulted, not guessed: a backfilled row knows
+    # only how the maker is spelled, and an aftermarket part filed as genuine is a promise the
+    # till cannot keep, so the correction is a curator's tap on this page.
+    brand_type = models.CharField(max_length=12, choices=TYPE_CHOICES, default='genuine')
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['name']
+        verbose_name_plural = 'brands'
+
+    def save(self, *args, **kwargs):
+        self.name_key = catalog_brand_key(self.name)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.name
+
+
 class MasterProduct(CoreModel):
     """Platform-wide catalogue row shared by every shop (Phase 1 tap-to-add).
 
@@ -164,6 +290,12 @@ class MasterProduct(CoreModel):
 
     name = models.CharField(max_length=255, db_index=True)
     brand = models.CharField(max_length=100, blank=True, db_index=True)
+    # The maker as a link, sitting beside the text rather than replacing it. Nullable because a
+    # row filed before this table existed — or whose spelling no Brand row answers for yet — is
+    # still a product a merchant can add. ``backfill_brands`` sets it; nothing here infers it.
+    brand_ref = models.ForeignKey(
+        Brand, on_delete=models.SET_NULL, null=True, blank=True, related_name='master_products',
+    )
     # ``catalog_identity(brand, name)`` written down instead of recomputed on every filing.
     # It is what lets the duplicate guard answer from an index rather than by walking the
     # whole table, and what the database refuses a second live row on. Kept fresh by
@@ -192,6 +324,11 @@ class MasterProduct(CoreModel):
     # held base64 data URLs, which URLField would reject on write.
     image_url = models.TextField(blank=True, null=True)
     default_warranty = models.CharField(max_length=100, blank=True)
+    # The same promise as a number, beside the text rather than replacing it. "12 months warranty" and
+    # "1 year warranty" are one promise written two ways, and a sheet that carries only the prose is
+    # how a filter by length of cover can never be built. Nullable: a grocery row has no warranty, and
+    # ``0`` would be a claim about it.
+    warranty_months = models.PositiveIntegerField(null=True, blank=True)
     requires_imei = models.BooleanField(default=False)
     attributes = models.JSONField(default=dict, blank=True, null=True)
     # The sizes and colours this one product comes in, filed here instead of as one row
@@ -268,6 +405,7 @@ class MasterProduct(CoreModel):
         # index keeps the last full picture instead of a stale half of an object in memory.
         if kwargs.get('update_fields') is None:
             self.record_codes()
+            self.sync_variants()
 
     def code_entries(self) -> list:
         """Every code printed on this row's boxes: ``[(code, scope, option_value)]``.
@@ -310,8 +448,112 @@ class MasterProduct(CoreModel):
                 ignore_conflicts=True,
             )
 
+    def variant_entries(self) -> list:
+        """``[(type, value, value_key, barcode)]`` for every size and colour this row offers."""
+        return variant_entries_for(self.size_options, self.colour_options)
+
+    def sync_variants(self):
+        """Mirror the option lists onto ``MasterProductVariant`` rows, staying a mirror.
+
+        The desk form, the admin page and the spreadsheet all write the JSON, so this runs on every
+        full save and no door has to remember it. Three rules are what keeps the copy honest while the
+        JSON is still the source:
+
+        * a value that comes back is *revived* rather than re-inserted, so a size a lead removed and
+          restored keeps the row a shop's shelf may already be matched to;
+        * a value that leaves goes inactive instead of vanishing, because a merchant stocked at ``20L``
+          before the catalogue stopped offering it still sells at 20L;
+        * nothing is invented from the product's name or its specs: only what the lists hold.
+        """
+        wanted = {(kind, key): (value, barcode)
+                  for kind, value, key, barcode in self.variant_entries()}
+        held = {(row.variant_type, row.value_key): row
+                for row in MasterProductVariant.objects.filter(master_product=self)}
+        with transaction.atomic():
+            for (kind, key), (value, barcode) in wanted.items():
+                row = held.get((kind, key))
+                if row is None:
+                    MasterProductVariant.objects.create(
+                        master_product=self, variant_type=kind, value=value, barcode=barcode)
+                    continue
+                # The key cannot change — the pair it is matched on came from it — so only the
+                # spelling a typist corrected and the code on the box are rewritten here.
+                changed = []
+                if row.value != value:
+                    row.value = value
+                    changed.append('value')
+                if row.barcode != barcode:
+                    row.barcode = barcode
+                    changed.append('barcode')
+                if not row.is_active:
+                    row.is_active = True
+                    changed.append('is_active')
+                if changed:
+                    row.save(update_fields=changed)
+            for (kind, key), row in held.items():
+                if (kind, key) not in wanted and row.is_active:
+                    MasterProductVariant.objects.filter(pk=row.pk).update(is_active=False)
+
     def __str__(self):
         return f"{self.brand} {self.name}".strip()
+
+
+class MasterProductVariant(CoreModel):
+    """One size or colour a catalogue row offers, filed as a row instead of an entry in a list.
+
+    ``size_options`` answers "what does this come in", which is all a picker has ever needed. It cannot
+    answer the two questions the next slice asks — which shelf lines stand on ``30L``, and which variant
+    owns the code a till just scanned — because a value inside a JSON list has no key, no index and no
+    constraint on it. That is the same wall ``MasterProductCode`` hit from the other side: a size's
+    barcode is only findable once it is a column somewhere the database can be asked about.
+
+    Mirrored, not moved. Every door still writes the JSON and every reader still shows it, so a row here
+    that disagrees with its own list is a bug in this table rather than a lost size. ``value_key`` is the
+    fold the shelf match already runs on (``variant_key_part``), so "20L" and "20 lita" are one bucket
+    here for the same reason they are one bucket on a shop's shelf.
+    """
+
+    TYPE_CHOICES = tuple((kind, kind.capitalize()) for kind in VARIANT_TYPES)
+
+    # CASCADE, like the fits table: a variant of a product that is gone is nothing.
+    master_product = models.ForeignKey(
+        MasterProduct, on_delete=models.CASCADE, related_name='variants',
+    )
+    variant_type = models.CharField(max_length=12, choices=TYPE_CHOICES, default='size')
+    # The typist's own spelling, kept exactly as ``size_options`` holds it — a shoe is "UK 43" and a
+    # colour is "nyekundu", neither of which this module may canonicalise.
+    value = models.CharField(max_length=VARIANT_VALUE_MAX)
+    # ``variant_key_part(value)`` written down, so the rule below is an indexed database constraint
+    # rather than a read-then-write two curators a second apart both pass.
+    value_key = models.CharField(max_length=VARIANT_KEY_MAX, db_index=True)
+    # The code printed on this bucket's own box, blank when the family barcode is the only one. It
+    # duplicates what the JSON carries for exactly as long as the JSON is the source.
+    barcode = models.CharField(max_length=VARIANT_BARCODE_MAX, blank=True, default='', db_index=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        # Plain ``Meta``, the way every model here declares its rules.
+        ordering = ['master_product', 'variant_type', 'value']
+        verbose_name = 'catalogue variant'
+        verbose_name_plural = 'catalogue variants'
+        constraints = [
+            # One row per bucket on a product: "30L" and "30 litres" arrive at the same key, and a
+            # table that held both would be the duplicate this feature exists to remove.
+            models.UniqueConstraint(
+                fields=['master_product', 'variant_type', 'value_key'],
+                name='uniq_variant_per_row_type_and_key',
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        # Collapsed and bounded the way the JSON entry was before it got here, and re-derived on every
+        # write so the key cannot fall behind the word it folds.
+        self.value = ' '.join(str(self.value or '').split())[:VARIANT_VALUE_MAX]
+        self.value_key = variant_key_part(self.value)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f'{self.master_product} — {self.variant_type} {self.value}'
 
 
 class MasterProductCode(CoreModel):
@@ -352,6 +594,51 @@ class MasterProductCode(CoreModel):
         return f'{self.code} → {self.master}'
 
 
+class MasterProductCompatibility(CoreModel):
+    """One catalogue row that fits one thing: this brake shoe is for that Boxer.
+
+    The join the reverse question needs. A merchant asking "what do you have for a Hiace" can only
+    be answered from a table that holds the pair, because the answer is currently spread across a
+    size list, a product name and a free-text attribute — and a search for "Hiace" in the picker
+    finds a row whose name says ``Brake Shoe``.
+
+    Nothing is copied onto this row: it points at a product and at a target and carries the note a
+    curator adds when the fit needs qualifying ("front only", "2019 up"). The master row keeps its
+    own name and the target keeps its own spelling, so correcting either reaches every product
+    that mentions it instead of needing each pair rewritten.
+
+    ``is_verified`` is a curator's mark that this pair was checked, not a gate: filing a fit and
+    confirming it are separate taps, because a list that only shows confirmed pairs reads as an
+    empty catalogue to the first shop that asks.
+    """
+
+    master_product = models.ForeignKey(
+        MasterProduct, on_delete=models.CASCADE, related_name='fitments',
+    )
+    # CASCADE both ways, which is the difference between this table and ``MasterProduct.brand_ref``:
+    # a fit is nothing without both ends, so a retired product or a deleted target takes the claim
+    # with it rather than leaving a row that points at nothing.
+    fitment_target = models.ForeignKey(
+        FitmentTarget, on_delete=models.CASCADE, related_name='compatible_products',
+    )
+    fit_note = models.TextField(blank=True)
+    is_verified = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ['-created_at']
+        verbose_name = 'product fit'
+        verbose_name_plural = 'product fits'
+        constraints = [
+            # One row per pair: the same shoe filed against a bike twice would show the merchant
+            # the same product twice in one answer.
+            models.UniqueConstraint(fields=['master_product', 'fitment_target'],
+                                    name='uniq_fit_product_target'),
+        ]
+
+    def __str__(self):
+        return f'{self.master_product} fits {self.fitment_target}'
+
+
 class CatalogEdit(CoreModel):
     """One attributed change to a catalogue row, with what it replaced.
 
@@ -369,9 +656,11 @@ class CatalogEdit(CoreModel):
         ('rejected', 'Rejected'),
         ('retired', 'Switched off'),
         ('restored', 'Restored'),
-        # A shop stocking a size the row never offered. This is an ask about the row rather than
-        # a change to it: the rep's shelf is already written, and the catalogue stays the lead's.
-        ('requested', 'Shop asked for a variant'),
+        # Someone at a desk wants a word the catalogue does not carry yet: a size or colour a shop
+        # stocked, or a maker and a fit a typist typed. It is an ask about the row rather than a change
+        # to it: the rep's shelf and the typist's spelling are already written, and the vocabulary
+        # stays the lead's to file.
+        ('requested', 'Asked for a word the catalogue lacks'),
     )
     master_product = models.ForeignKey(
         MasterProduct, on_delete=models.CASCADE, related_name='edits',

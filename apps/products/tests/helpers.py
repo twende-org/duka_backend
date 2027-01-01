@@ -48,6 +48,41 @@ def catalog(name, brand='Tecno', category='Smartphones', **kwargs):
     )
 
 
+def filed_makers(*names):
+    """The makers a sheet or a desk is then allowed to name.
+
+    Nothing in the catalogue creates a ``Brand`` from typing — the importer refuses an unfiled maker and
+    the filing desk asks a lead instead — so a test that types "Sunco" has to file Sunco first. One
+    helper, because that rule reaches every door that reads a brand.
+    """
+    from apps.products.models import Brand
+
+    return [Brand.objects.create(name=name) for name in names]
+
+
+def filed_fits(section, *branch, kinds=('make', 'model', 'engine', 'device')):
+    """File a fitment chain in one vertical and hand back the deepest node.
+
+    ``filed_fits(food, 'Toyota', 'Hiace', '2.8L')`` is how a row comes to be allowed to claim
+    "Toyota > Hiace > 2.8L". The type walks down the ladder the tree's own shape uses — a make, then a
+    model, then what hangs off a model — so a fixture reads like the filing door rather than inventing a
+    fourth kind for a leaf.
+
+    Existing branches are reused, not recreated: a make is unique at the top of the tree by the table's
+    own rule, and a fixture that files "TVS" twice to build two models is a fixture that cannot state
+    the case it means to test.
+    """
+    from apps.products.models import FitmentTarget
+
+    parent = None
+    for depth, name in enumerate(branch):
+        parent, _ = FitmentTarget.objects.get_or_create(
+            name=name, parent=parent,
+            target_type=kinds[0] if depth == 0 else kinds[min(depth, len(kinds) - 1)],
+            defaults={'section': section})
+    return parent
+
+
 def asked(row, shop, value, kind='size', user=None):
     """One shop's ask for a variant the catalogue never filed, filed the way the tap files it.
 

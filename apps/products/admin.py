@@ -2,8 +2,9 @@ from django import forms
 from django.contrib import admin
 
 from apps.products.models import (
-    B2BStockTransfer, B2BStockTransferItem, Category, CatalogCategory, CatalogSection,
-    Inventory, InventoryMovement, Product, StockTransfer, MasterProduct, InventorySerialItem,
+    B2BStockTransfer, B2BStockTransferItem, Brand, Category, CatalogCategory, CatalogSection,
+    FitmentTarget, Inventory, InventoryMovement, MasterProductCompatibility, Product, StockTransfer,
+    MasterProduct, InventorySerialItem,
 )
 # pyrefly: ignore [missing-import]
 from apps.products.services import catalog_code_clashes, catalog_name_clash, catalog_variant_clash
@@ -54,6 +55,81 @@ class CatalogCategoryAdmin(admin.ModelAdmin):
     @admin.display(description='catalogue rows')
     def products_using(self, obj):
         return MasterProduct.objects.filter(section=obj.section, category_name__iexact=obj.name).count()
+
+
+@admin.register(FitmentTarget)
+class FitmentTargetAdmin(admin.ModelAdmin):
+    """The tree a product is said to fit: make, then model, then engine.
+
+    The parent and section filters are the whole point of this page: a curator correcting a lane's
+    fits works one branch at a time, and a flat list of every target in the country turns a merge
+    into a scroll. ``name_key`` is read-only because it is the fold, not a second name — the row is
+    renamed by editing ``name``, which rewrites the key with it.
+    """
+
+    list_display = ('name', 'path', 'section', 'target_type', 'products_fitted', 'children_count',
+                    'is_active', 'sort_order')
+    list_filter = ('section', 'parent', 'target_type', 'is_active')
+    search_fields = ('name', 'name_key')
+    readonly_fields = ('name_key', 'created_at', 'updated_at')
+    ordering = ('section', 'sort_order', 'name')
+
+    @admin.display(description='under', ordering='parent__name')
+    def path(self, obj):
+        """Who this row hangs under, so "GL" reads as "Toyota GL" rather than a floating code."""
+        return obj.parent.name if obj.parent_id else '— top of tree —'
+
+    @admin.display(description='products fitted')
+    def products_fitted(self, obj):
+        return obj.compatible_products.count()
+
+    @admin.display(description='below it')
+    def children_count(self, obj):
+        return obj.children.count()
+
+
+@admin.register(MasterProductCompatibility)
+class MasterProductCompatibilityAdmin(admin.ModelAdmin):
+    """Every claim that a product fits a thing, with the note that qualifies it.
+
+    Read as a worklist rather than a log: filtering to unverified rows is how a lead spends an hour
+    confirming a lane's fits, and the same filter with ``is_verified`` false and one target chosen is
+    the list of what that bike still has nobody standing behind.
+    """
+
+    list_display = ('master_product', 'fitment_target', 'fit_note', 'is_verified', 'created_at')
+    list_filter = ('is_verified', 'fitment_target__section', 'fitment_target__target_type')
+    search_fields = ('master_product__name', 'master_product__brand', 'fitment_target__name',
+                     'fit_note')
+    readonly_fields = ('created_at', 'updated_at')
+    list_select_related = ('master_product', 'fitment_target')
+    ordering = ('-created_at',)
+
+
+@admin.register(Brand)
+class BrandAdmin(admin.ModelAdmin):
+    """Each maker the catalogue files under, once.
+
+    The count is the reason this page exists: a maker holding two rows shows two numbers that are
+    both wrong, and the one a curator acts on is whichever row the last typist happened to hit.
+    ``brand_type`` is set by hand here — nothing may guess whether a box is genuine.
+    """
+
+    list_display = ('name', 'brand_type', 'products_filed', 'spellings_filed', 'is_active', 'created_at')
+    list_filter = ('brand_type', 'is_active')
+    search_fields = ('name', 'name_key')
+    readonly_fields = ('name_key', 'created_at', 'updated_at')
+    ordering = ('name',)
+
+    @admin.display(description='catalogue rows')
+    def products_filed(self, obj):
+        return obj.master_products.count()
+
+    @admin.display(description='spellings it answers for')
+    def spellings_filed(self, obj):
+        # More than one is the folding doing its job on rows the typists spelled differently; a
+        # number climbing past that is the free-text column still drifting onto a new spelling.
+        return obj.master_products.values('brand').distinct().count()
 
 
 class MasterProductAdminForm(forms.ModelForm):

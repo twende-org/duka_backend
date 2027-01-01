@@ -12,6 +12,7 @@ from api.v1.views.products import (
     CatalogCategoryListView, CatalogCategoryDetailView, CatalogEditListView,
     CatalogBrandListView, CatalogFitmentTargetListView, CatalogVocabularyView,
     CatalogAskListView, CatalogAskResolveView, CatalogMyAskView,
+    CatalogFitmentClaimListView, CatalogFitmentClaimVerifyView,
     CatalogCreditListView, CatalogMyCreditView, CatalogCreditPayView,
     CatalogAiDraftView,
 )
@@ -264,6 +265,13 @@ urlpatterns = [
     # And the same lines read back from the shop that asked them, so a refusal reaches the rep who is
     # standing at the shelf instead of only the one who happens to tap the same chip again next week.
     path('catalog/asks/mine/', CatalogMyAskView.as_view(), name='catalog-asks-mine'),
+    # A fit claim answers a customer the moment a shop stocks the row, so the queue of unchecked ones
+    # gets its own door: read the pairs a typist typed, then confirm or turn back one with the person
+    # and the moment written into the catalogue's own trail.
+    path('catalog/fitment-claims/', CatalogFitmentClaimListView.as_view(),
+         name='catalog-fitment-claims'),
+    path('catalog/fitment-claims/<str:pk>/verify/', CatalogFitmentClaimVerifyView.as_view(),
+         name='catalog-fitment-claim-verify'),
     # Who filed what and what it is worth: a bundle of rows a lead accepted pays 10,000 TZS,
     # and the rows carry their own value, so the count lives in settings rather than here.
     # Paying is platform money, so the board and the payout door answer to the admin one;

@@ -661,6 +661,10 @@ class CatalogEdit(CoreModel):
         # to it: the rep's shelf and the typist's spelling are already written, and the vocabulary
         # stays the lead's to file.
         ('requested', 'Asked for a word the catalogue lacks'),
+        # A fit was checked against the part rather than typed. The row itself does not change, so this
+        # is the only way to see who decided a brake shoe really does go on a Hiace, and when — a claim
+        # answers a customer's question the moment a shop stocks the row, and nothing gates on it.
+        ('verified', 'Confirmed or turned down a fit'),
     )
     master_product = models.ForeignKey(
         MasterProduct, on_delete=models.CASCADE, related_name='edits',

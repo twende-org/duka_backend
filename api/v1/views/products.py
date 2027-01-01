@@ -19,7 +19,7 @@ from django.utils import timezone
 from apps.products.models import (
     Product, Category, MerchantCategory, Inventory, InventoryMovement, StockTransfer,
     Brand, CatalogCategory, CatalogEdit, CatalogSection, CatalogCredit, FitmentTarget, MasterProduct,
-    MasterProductVariant, InventorySerialItem,
+    MasterProductCompatibility, MasterProductVariant, InventorySerialItem,
 )
 from api.v1.serializers.products import (
     ProductSerializer, CategorySerializer, MerchantCategorySerializer,
@@ -47,7 +47,7 @@ from apps.core.permissions import IsCatalogCurator, IsCatalogLead, IsPlatformAdm
 # pyrefly: ignore [missing-import]
 from apps.core.catalog_policy import (
     CATALOG_UNDO_WINDOW_DAYS, CURATOR_DAILY_WRITE_CAP, can_read_section, can_retire_row,
-    can_write_section, curator_section_keys, is_lead, readable_section_keys,
+    can_write_section, curator_section_keys, is_lead, readable_section_keys, row_section_key,
     seconds_to_daily_reset, writes_left_today,
 )
 from apps.shops.models import Branch, Shop, live_membership
@@ -1650,6 +1650,151 @@ class CatalogMyAskView(APIView):
             'askedAt': group['askedAt'], 'resolvedAt': group['resolvedAt'],
             'shopIds': group['shopIds'],
         } for group in catalog_asks(None, shop_ids=shops)]})
+
+
+def _fitment_claim_payload(claim) -> dict:
+    """One "this part fits that thing", with the row it belongs to and the whole branch it claims.
+
+    A curator judging a fit needs three words on the same line — what the part is, who made it, and
+    what it is said to fit — because "fits GL" is not a question anyone can answer from memory. The
+    path travels already joined so the desk never rebuilds the tree to draw it, and the row's review
+    state rides along so a confirmed fit that has not been published yet does not read as live stock.
+    """
+    row = claim.master_product
+    target = claim.fitment_target
+    return {
+        'id': str(claim.pk),
+        'rowId': str(row.pk),
+        'rowName': str(row),
+        'name': row.name,
+        'brand': row.brand,
+        'sectionKey': row_section_key(row),
+        'categoryName': getattr(row.category, 'name', '') if row.category_id else '',
+        'targetId': str(target.pk),
+        'targetName': target.name,
+        'targetType': target.target_type,
+        'fitPath': fitment_path(target),
+        'note': claim.fit_note,
+        'verified': claim.is_verified,
+        'claimedAt': claim.created_at,
+        'reviewStatus': row.review_status,
+        'isActive': row.is_active,
+    }
+
+
+def _section_scope(section_ref: str) -> Q:
+    """Both ways a row names its lane, for a filter that must not miss the unlinked ones."""
+    return (Q(master_product__section__key__iexact=section_ref)
+            | Q(master_product__section__isnull=True, master_product__niche__iexact=section_ref))
+
+
+class CatalogFitmentClaimListView(APIView):
+    """``GET /api/v1/catalog/fitment-claims/?status=unverified&section=&row=`` — the fits to check.
+
+    A fit claim answers a customer's question the moment a shop stocks the row: ``?fits=Hiace`` reads
+    the pair with no review gate, deliberately, so a lead's backlog cannot empty a shelf. That makes
+    the unverified queue the only place where a wrong "fits" gets caught, and until now it had no
+    surface at all — a claim was typed at the filing form and never looked at again.
+
+    Read is curator work, narrowed to the verticals this person sees, the same way the edit feed is.
+    The default is the queue rather than everything, because the desk opens this to find work.
+    """
+
+    permission_classes = [IsAuthenticated, IsCatalogCurator]
+
+    def get(self, request):
+        params = request.query_params
+        wanted = (first_param(params, 'status', 'state') or 'unverified').strip().lower()
+        if wanted not in ('unverified', 'verified', 'all'):
+            raise DRFValidationError({'status': 'Use unverified, verified or all.'})
+        keys = set(readable_section_keys(request.user))
+        # The claim inherits its row's vertical: fits are filed against a branch, but the branch means
+        # something in one lane and nothing in another. A row with neither is nobody's queue.
+        claims = MasterProductCompatibility.objects.select_related(
+            'master_product__section', 'master_product__category',
+            'fitment_target__parent__parent__parent',
+        ).filter(
+            Q(master_product__section__key__in=keys)
+            | Q(master_product__section__isnull=True, master_product__niche__in=keys)
+        )
+        if wanted != 'all':
+            claims = claims.filter(is_verified=(wanted == 'verified'))
+        section_ref = (first_param(params, 'section', 'vertical') or '').strip()
+        if section_ref:
+            if not can_read_section(request.user, section_ref):
+                raise PermissionDenied('That vertical is not one you can read.')
+            claims = claims.filter(_section_scope(section_ref))
+        row_ref = first_param(params, 'row', 'masterProductId')
+        if row_ref:
+            claims = claims.filter(master_product_id=row_ref)
+        claims = claims.order_by('created_at', 'pk')[:500]
+        rows = [_fitment_claim_payload(claim) for claim in claims]
+        # Counted on its own so a desk filtering to "verified" still sees how much is left, and
+        # before the row filter: "5 waiting" on the panel means the vertical, not one row.
+        waiting = MasterProductCompatibility.objects.filter(is_verified=False).filter(
+            Q(master_product__section__key__in=keys)
+            | Q(master_product__section__isnull=True, master_product__niche__in=keys))
+        if section_ref:
+            waiting = waiting.filter(_section_scope(section_ref))
+        return Response({'claims': rows, 'status': wanted, 'unverified': waiting.count()})
+
+
+class CatalogFitmentClaimVerifyView(APIView):
+    """``POST /api/v1/catalog/fitment-claims/<pk>/verify/`` — confirm or un-confirm one fit.
+
+    ``{verified: true|false, note: "front only"}``. The note is the qualifying half of the same
+    judgement: a fit that is true for the front axle is filed with that sentence rather than refused,
+    because the customer asking about the back needs to be told, not sent an empty list.
+
+    The vertical decides who may tap it, not the row's author. A fit is a promise about someone else's
+    vehicle, and the person who typed it is the one whose typing is being checked — the row itself is
+    untouched here, so the rule that keeps teammates off each other's typing has nothing to protect.
+    A superuser answers for any lane. Nothing about the flip consumes the daily typing ceiling:
+    judging fifteen fits is not fifteen rows of work, and a capped curator who cannot type should still
+    be able to close the queue.
+    """
+
+    permission_classes = [IsAuthenticated, IsCatalogCurator]
+
+    def post(self, request, pk=None):
+        claim_id = resolve_legacy_pk(MasterProductCompatibility, pk) if pk else None
+        claim = MasterProductCompatibility.objects.select_related(
+            'master_product__section', 'fitment_target__parent__parent__parent'
+        ).filter(pk=claim_id).first() if claim_id else None
+        if claim is None:
+            raise DRFValidationError({'id': 'No fit claim with that id. Reload the queue.'})
+        row = claim.master_product
+        if not can_write_section(request.user, row_section_key(row)):
+            raise PermissionDenied(
+                f'"{row}" sits in a vertical you do not file into. Ask that team to check its fits.')
+        raw = request.data.get('verified')
+        if raw is None:
+            raw = request.data.get('decision')
+        if isinstance(raw, bool):
+            wanted = raw
+        else:
+            text = str(raw or '').strip().lower()
+            if text in ('1', 'true', 'yes', 'verified'):
+                wanted = True
+            elif text in ('0', 'false', 'no', 'unverified'):
+                wanted = False
+            else:
+                raise DRFValidationError({'verified': (
+                    'Say true when the fit is checked, false to send it back to the queue.'
+                )})
+        path = fitment_path(claim.fitment_target)
+        before = {**catalog_snapshot(row), 'fitClaim': path, 'fitVerified': claim.is_verified}
+        update = ['is_verified']
+        claim.is_verified = wanted
+        if 'note' in request.data:
+            note = ' '.join(str(request.data.get('note') or '').split())[:500]
+            if note != claim.fit_note:
+                claim.fit_note = note
+                update.append('fit_note')
+        claim.save(update_fields=update + ['updated_at'])
+        after = {**catalog_snapshot(row), 'fitClaim': path, 'fitVerified': claim.is_verified}
+        log_catalog_edit(row, request.user, 'verified', before, after)
+        return Response(_fitment_claim_payload(claim))
 
 
 class CatalogCreditListView(APIView):

@@ -300,8 +300,8 @@ docker compose -f docker-compose.prod.yml exec api python manage.py createsuperu
 
 CI (`.github/workflows/ci.yml`) runs the test suite on every push, then — on `main`
 only — builds the image, pushes it to Docker Hub and redeploys over SSH. Required
-repository secrets: `DOCKER_USERNAME`, `DOCKER_PASSWORD`, `SERVER_HOST`,
-`SERVER_USER`, `SERVER_KEY`. Set `BACKEND_IMAGE` in the server environment to the
+repository secrets: `DOCKER_USERNAME`, `DOCKER_PASSWORD`, `SSH_HOST`, `SSH_USER`,
+`SSH_PRIVATE_KEY`. Set `BACKEND_IMAGE` in the server environment to the
 pushed tag (default `duka_backend:latest`) if you want deploys to pull instead of
 build.
 

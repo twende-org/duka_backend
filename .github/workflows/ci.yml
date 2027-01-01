@@ -144,11 +144,18 @@ jobs:
             docker compose up -d db redis
             docker compose pull api worker beat
 
-            # One-off container: migrate once (not per-replica), populate the
-            # shared static volume, and load the shared catalog before any api
-            # replica starts serving. The seeder is get_or_create-keyed, so
-            # every deploy re-runs it harmlessly.
-            docker compose run --rm --no-deps api sh -c "python manage.py migrate --noinput && python manage.py collectstatic --noinput && python manage.py seed_electronics_catalog --apply"
+            # One-off container: migrate once (not per-replica) and populate the
+            # shared static volume before any api replica starts serving.
+            #
+            # The seeder runs DRY-RUN here, as a canary only — `--apply` is manual.
+            # It is keyed on exact (brand, name) text and only ever inserts, so on a
+            # row a curator has renamed it either resurrects the old spelling as a
+            # second live product, or the new row collides on `identity_key` and the
+            # IntegrityError aborts the deploy. It also lands after the migrate and
+            # before `up -d`, so any row it writes was never in the fitment backfill's
+            # audit dump and would go live unjudged. `N to create` in this log is the
+            # signal to seed by hand and re-audit before a backfill.
+            docker compose run --rm --no-deps api sh -c "python manage.py migrate --noinput && python manage.py collectstatic --noinput && python manage.py seed_electronics_catalog"
 
             docker compose up -d
             docker compose ps

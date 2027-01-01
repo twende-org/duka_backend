@@ -1,11 +1,14 @@
 """Turn a spreadsheet of products into catalogue rows, one verdict per row.
 
 The typing team works in a Google Sheet because that is where a price-list photo
-gets transcribed; this is the door from that sheet into ``MasterProduct``. It is a
-management command rather than a browser upload because the valuable part is the
-report: 200 rows arriving with "row 14: 'TV' is listed as 'Televisions' in Phones &
-Electronics" is a sheet that gets fixed, where a silent partial import is a
-catalogue nobody trusts.
+gets transcribed; this is the terminal door from that sheet into ``MasterProduct``.
+Its reason for existing is the report: 200 rows arriving with "row 14: 'TV' is
+listed as 'Televisions' in Phones & Electronics" is a sheet that gets fixed, where a
+silent partial import is a catalogue nobody trusts. The desk's upload
+(``POST /api/v1/catalog/sheet/preview/``) answers the same questions for somebody who
+will not open a terminal, and both of them read the rules out of
+:mod:`apps.products.catalog_sheet` rather than keeping a copy — two judges is how one
+sheet ends up fileable in a browser and refused in a terminal.
 
 Nothing here goes live on its own. Rows are filed pending and inactive and are
 published by a *different* named account (``--publish-by``), which is the same
@@ -55,9 +58,7 @@ from django.utils import timezone
 from apps.core.catalog_policy import (
     CURATOR_DAILY_WRITE_CAP, can_write_section, is_curator, is_lead, writes_left_today,
 )
-from apps.products.models import (
-    Brand, CatalogCategory, CatalogSection, FitmentTarget, MasterProduct,
-)
+from apps.products.models import CatalogCategory, CatalogSection, MasterProduct
 from apps.products.services import (
     catalog_code_clashes, catalog_name_clash, catalog_snapshot, catalog_variant_clash,
     log_catalog_edit, set_row_fitments,
@@ -68,6 +69,9 @@ from apps.products.catalog_fields import (
     catalog_brand_key, catalog_code_key, catalog_identity, clean_variant_options, code_entries_for,
     fitment_key, variant_advice,
 )
+from apps.products.catalog_sheet import (
+    ean_check_digit_ok, fold_path, model_in_sizes, near_words, vocabulary_tables, warranty_months,
+)
 from apps.users.models import User
 
 TRUTHY = {'1', 'true', 'yes', 'y', 'ndiyo', 'imei'}
@@ -75,78 +79,19 @@ COLUMNS = ('name', 'brand', 'category', 'section', 'barcode', 'image_url', 'warr
            'warranty_months', 'requires_imei', 'sizes', 'colours', 'fits')
 MAX_REASONS = 25
 
-#: The unit words a warranty cell may carry beside its number, in the two languages a carton is
-#: printed in. A bare number is months — the column's name says so — and a year converts, because
-#: "mwaka 1" is the common way the promise is written and refusing it only teaches a typist to type 12.
-MONTH_WORDS = ('m', 'mo', 'month', 'months', 'mwezi', 'miezi')
-YEAR_WORDS = ('y', 'yr', 'yrs', 'year', 'years', 'mwaka', 'miaka')
-WARRANTY_SHAPE = re.compile(r'^(\d+)\s*([a-z]*)$')
-
 
 def words_in_cell(raw) -> list:
     """Several vocabulary words typed into one cell, split the way the size column splits them.
 
     One rule for both, because a sheet that reads "Boxer; Hiace" as one model called "Boxer; Hiace"
     is refused for a reason the typist cannot see.
+
+    Wider than the v2 sheet's splitter, which takes ``;`` only: this command reads hand-made CSVs where a
+    quoted cell carries commas, and a comma inside a *name* is why the browser door refused that separator
+    at all. Two splitters, because two files with two honest conventions; one judge for everything a line
+    means, which is what ``catalog_sheet`` is for.
     """
     return [word.strip() for word in re.split(r'[,\n;|·]+', str(raw or '')) if word.strip()]
-
-
-def warranty_months(raw):
-    """``(months, problem)`` for a warranty cell — the number a filter reads, not the sentence.
-
-    Returns ``(None, '')`` for a blank cell, which is "not stated" rather than zero: a grocery row has
-    no warranty, and a 0 filed against it is a claim that it has one and that it is worthless.
-    """
-    text = ' '.join(str(raw or '').split()).lower()
-    if not text:
-        return None, ''
-    shape = re.sub(r'\s+', '', text)
-    match = WARRANTY_SHAPE.match(shape)
-    if match is None:
-        return None, f'"{raw}" is not a count of months'
-    count, unit = int(match.group(1)), match.group(2)
-    if not unit or unit in MONTH_WORDS:
-        return count, ''
-    if unit in YEAR_WORDS:
-        return count * 12, ''
-    return None, f'"{raw}" says "{unit}", which is neither months nor years'
-
-
-def fold_path(raw) -> str:
-    """A whole branch written as one name, folded so "toyota>hiace" finds "Toyota > Hiace".
-
-    The separators go because a cell is typed, not exported: one typist writes the arrow, the next
-    writes only the model, and both mean the same branch.
-    """
-    return re.sub(r'\s*>\s*', ' ', str(raw or '')).strip().lower()
-
-
-def near_words(word, pool, limit=3) -> list:
-    """The filed words a mistyped cell most plausibly meant, for a refusal that ends a round trip.
-
-    Matched both ways as a substring, because a typist writing "Hiace 2.8L" over a filed "Hiace 2.8" is
-    one character away from a row that exists — and a refusal that says only "no such fit" sends them to
-    ask a colleague which spelling the platform keeps.
-    """
-    folded = fitment_key(fold_path(word))
-    if not folded:
-        return []
-    return sorted({label for key, label in pool if folded in key or key in folded})[:limit]
-
-
-def ean_check_digit_ok(code: str) -> bool:
-    """Guard digit for an all-digit EAN/UPC, so a mistyped code never reaches a till.
-
-    Worth the twelve lines: a barcode that is one character wrong does not fail
-    loudly. It either matches nothing in the POS, or it matches some other product
-    and a cashier sells cooking oil while the shop's stock count says sugar.
-    """
-    digits = re.sub(r'[\s-]', '', code)
-    if not digits.isdigit() or len(digits) not in (8, 12, 13):
-        return True  # not an EAN-shaped code at all: a shop's own SKU is fair game
-    total = sum(int(d) * (3 if i % 2 == 0 else 1) for i, d in enumerate(reversed(digits[:-1])))
-    return (10 - total % 10) % 10 == int(digits[-1])
 
 
 class Command(BaseCommand):
@@ -190,7 +135,7 @@ class Command(BaseCommand):
         forced = self._forced_section(options['section'])
         rows = self._read(path)
 
-        plan, problems = self._validate(rows, owner, forced, self._vocabulary())
+        plan, problems = self._validate(rows, owner, forced, vocabulary_tables())
         if not options['apply']:
             self._report(plan, problems, owner, publisher, applied=False)
             self.stdout.write('')
@@ -275,44 +220,12 @@ class Command(BaseCommand):
         self.stdout.write('')
         self.stdout.write('Put the English word in the category column, the key in the section column.')
 
-    def _vocabulary(self):
-        """Every maker and fit a sheet is allowed to name, indexed once for the whole run.
-
-        Two hundred rows each asking "is Sunco filed?" is two hundred queries for one answer, and a
-        typist re-running a refused sheet needs the same list again. A maker is keyed on the fold its own
-        table is unique by; a fit on both its whole branch and its bare word, because a price list
-        carries whichever of the two the person typing had in front of them. The models and handsets come
-        out of the same walk as a third table, because the size column has to be read against them.
-        """
-        makers, maker_pool = {}, []
-        for maker in Brand.objects.filter(is_active=True).order_by('name'):
-            makers.setdefault(maker.name_key, maker)
-            maker_pool.append((maker.name_key, maker.name))
-
-        fits, fit_pool, models = {}, [], {}
-        for node in FitmentTarget.objects.filter(is_active=True).select_related(
-                'section', 'parent__parent__parent'):
-            # Every suffix of the branch is a way to name this node: "Boxer > BM 150" and "BM 150" and
-            # the whole "TVS > Boxer > BM 150" are one part, and a price list states whichever slice the
-            # person typing had in front of them. Two nodes sharing a suffix collide into one key, which
-            # is what the "filed N ways" refusal is for.
-            chain = [level.name for level in reversed(fitment_nodes(node))]
-            for start in range(len(chain)):
-                fits.setdefault(fitment_key(fold_path(' > '.join(chain[start:]))), []).append(node)
-            fit_pool.append((fitment_key(fold_path(fitment_path(node))), fitment_path(node)))
-            if node.target_type in ('model', 'device'):
-                # Only these two kinds are held for the size column to be checked against. A make is a
-                # maker and an engine is a measure a part is sold by — ``2L`` and ``D4D`` are branches of
-                # a tree and honest values in a sizes cell — while ``Hiace`` in a sizes cell is a fit
-                # typed one column to the left.
-                lane = node.section.key if node.section_id else ''
-                tokens = frozenset(fitment_key(node.name).split())
-                if tokens:
-                    models.setdefault(lane, {})[node.name] = tokens
-        return makers, maker_pool, fits, fit_pool, models
-
     def _sizes_hold_a_fit(self, cells, models, section_key):
         """Why to refuse the line when its size column names a thing the row is said to fit.
+
+        The check itself lives in ``catalog_sheet`` beside the rest of the judge, because a browser upload
+        and a terminal import have to refuse the same cell. What stays here is this command's own sentence:
+        a report somebody reads in a terminal is not the JSON the desk translates.
 
         A model filed in this vertical is not a size: nothing is stocked in "Hiace" the way a bucket is
         stocked in 30L, and the chip would sit on a merchant's picker promising variants that do not
@@ -323,16 +236,11 @@ class Command(BaseCommand):
         standard and ``A-34`` is a belt section, and both would be refused by a rule that only looked for
         the letters ``GL`` or ``A3`` inside them.
         """
-        held = list(models.get(section_key, {}).items()) + list(models.get('', {}).items())
-        if not held:
+        chip, name = model_in_sizes(clean_variant_options(cells.get('sizes')), models, section_key)
+        if not name:
             return ''
-        for option in clean_variant_options(cells.get('sizes')):
-            words = set(fitment_key(option['value']).split())
-            for name, tokens in held:
-                if tokens <= words:
-                    return (f'model word in sizes, move to fits — "{option["value"]}" says "{name}", '
-                            'which this vertical files as a fit and not as a size')
-        return ''
+        return (f'model word in sizes, move to fits — "{chip}" says "{name}", which this vertical files '
+                'as a fit and not as a size')
 
     def _read_vocabulary(self, cells, vocab, section_key):
         """The maker, the fits, the sizes and the warranty count this row states — or why to refuse it.

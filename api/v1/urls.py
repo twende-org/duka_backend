@@ -61,6 +61,8 @@ from api.v1.views.ai import (
 from api.v1.views.portal import PortalOrderListView, PortalReceiptListView
 from api.v1.views.identity import ResolveIdentityView
 from api.v1.views.uploads import MediaUploadView
+# A typist's spreadsheet, judged and filed by the server rather than the browser that opened the file.
+from api.v1.views.catalog_sheet import CatalogSheetPreviewView, CatalogSheetSubmitView
 from api.v1.views.support import AnnouncementViewSet, SupportTicketViewSet
 from api.v1.views.intake import IntakeBatchViewSet, IntakeQuotaView, ProductDraftViewSet
 
@@ -283,5 +285,11 @@ urlpatterns = [
     path('catalog/credits/', CatalogCreditListView.as_view(), name='catalog-credits'),
     path('catalog/credits/mine/', CatalogMyCreditView.as_view(), name='catalog-credits-mine'),
     path('catalog/credits/pay/', CatalogCreditPayView.as_view(), name='catalog-credits-pay'),
+    # A typist's spreadsheet, in the two halves the desk needs: ask what the file is worth before anything
+    # is written, then file what the answer allowed. The browser reads the workbook and the server decides
+    # what it means — an ``.xlsx`` needs a production package here to do a job the bundle already does, and
+    # a judge the client could not have run is the only reason to believe the report.
+    path('catalog/sheet/preview/', CatalogSheetPreviewView.as_view(), name='catalog-sheet-preview'),
+    path('catalog/sheet/submit/', CatalogSheetSubmitView.as_view(), name='catalog-sheet-submit'),
     path('', include(router.urls)),
 ]

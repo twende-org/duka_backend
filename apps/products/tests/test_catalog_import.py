@@ -12,16 +12,26 @@ create a shelf inside every shop that taps one of its rows in.
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import csv
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import TestCase
 
-from apps.products.models import CatalogCategory, CatalogEdit, CatalogSection, MasterProduct
-from apps.products.tests.helpers import catalog
+from apps.products.models import (
+    Brand, CatalogCategory, CatalogEdit, CatalogSection, FitmentTarget, MasterProduct,
+)
+from apps.products.tests.helpers import catalog, filed_fits, filed_makers
 from apps.users.models import User
 
-HEADER = 'name,brand,category,section,barcode,image_url,warranty,requires_imei'
+SHEET_COLUMNS = ('name', 'brand', 'category', 'section', 'barcode', 'image_url', 'warranty',
+                 'warranty_months', 'requires_imei', 'sizes', 'colours', 'fits')
+HEADER = ','.join(SHEET_COLUMNS)
+#: The old sheet, from before the vocabulary columns existed. Built by dropping them from the same
+#: tuple rather than typed again, so the two headers cannot drift into testing different shapes. Kept as
+#: a fixture because the importer has to read it: typing teams hold exports they made last month, and a
+#: template change that silently drops their rows is worse than a template that never changed.
+OLD_HEADER = ','.join(key for key in SHEET_COLUMNS if key not in ('warranty_months', 'fits'))
 
 
 def person(username, **flags):
@@ -41,15 +51,19 @@ class SheetCommandTests(TestCase):
         self.oil = CatalogCategory.objects.get(section=self.food, name='Cooking Oil')
         self.sugar = CatalogCategory.objects.get(section=self.food, name='Sugar & Salt')
         self.typist = curator('sheet-typist', 'food')
-        self.lead = curator('sheet-lead', 'food', 'electronics', lead=True)
+        self.lead = curator('sheet-lead', 'food', 'electronics', 'vehicles', lead=True)
+        # Every maker this suite types is one a lead filed first — the sheet cannot add a maker, which
+        # is the rule the refusal tests below are about.
+        filed_makers('Sunco', 'Bobs', 'Tecno', 'Kamba')
         self.tmp = TemporaryDirectory()
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def sheet(self, *lines):
+    def sheet(self, *lines, header=None):
         path = Path(self.tmp.name) / 'grocery.csv'
-        path.write_text('\r\n'.join([HEADER, *lines]) + '\r\n', encoding='utf-8')
+        path.write_text(
+            '\r\n'.join([header or HEADER, *lines]) + '\r\n', encoding='utf-8')
         return str(path)
 
     def run_command(self, path, **kwargs):
@@ -154,8 +168,8 @@ class DryRunTests(SheetCommandTests):
 class ApplyTests(SheetCommandTests):
     def test_filing_a_sheet_attributes_every_row_and_keeps_it_off_the_shelf(self):
         report, _ = self.run_command(
-            self.sheet('Sunco 5L,Sunco,Cooking Oil,food,,https://x/oil.jpg,1 year,',
-                       'Bobs 1kg,Bobs,Sugar & Salt,food,6001234567899,,,imei'),
+            self.sheet('Sunco 5L,Sunco,Cooking Oil,food,,https://x/oil.jpg,1 year,,',
+                       'Bobs 1kg,Bobs,Sugar & Salt,food,6001234567899,,,,imei'),
             apply=True)
         self.assertIn('filed 2 row(s)', report)
         rows = self.rows()
@@ -283,6 +297,10 @@ class WordsListingTests(SheetCommandTests):
         path = Path(self.tmp.name) / 'readme.csv'
         path.write_text('\r\n'.join(line for line in block.strip().splitlines()) + '\r\n',
                         encoding='utf-8')
+        # Every maker and fit the instructions show typed is one a lead filed — a sheet that taught
+        # typing teams to write an unfiled maker would fail here rather than on a terminal.
+        filed_makers('Pilot Lake', 'TVS')
+        filed_fits(CatalogSection.objects.get(key='vehicles'), 'TVS', 'King')
         report, _ = self.run_command(str(path), as_user='sheet-lead@example.com')
         self.assertIn('0 refused', report)
 
@@ -309,3 +327,143 @@ class WordsListingTests(SheetCommandTests):
     def test_a_section_that_does_not_exist_says_so(self):
         _, error = self.words('hardware')
         self.assertIn('No active catalog section keyed "hardware"', error)
+
+
+class VocabularyColumnTests(SheetCommandTests):
+    """The two vocabulary columns and the warranty count — what a sheet may name and never invent.
+
+    Written as the failures a typing team actually hits: a model typed into the fits column with a
+    spelling nobody filed, a fit borrowed from another vertical, an old export that has no such columns
+    at all. The rule under them is one sentence: a sheet reads the catalogue's vocabulary and does not
+    write it.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.vehicles = CatalogSection.objects.get(key='vehicles')
+        # The typist is granted the vertical these rows file into; the fitment rows themselves are a
+        # lead's filing, done here with ``filed_fits``.
+        self.typist.catalog_sections.add(self.vehicles)
+        filed_makers('TVS')
+        self.tvs = filed_fits(self.vehicles, 'TVS', 'King')
+        self.boxer = filed_fits(self.vehicles, 'TVS', 'Boxer', 'BM 150')
+
+    def part(self, name='Brake Shoe', **cells):
+        """One vehicle-part row, written by column rather than by counted commas.
+
+        Twelve columns is past the point where a fixture can be typed positionally without landing a fit
+        in the colour column — and a test that passes because it filled the wrong cell proves nothing.
+        """
+        row = {'brand': 'TVS', 'category': 'Vehicle Parts', 'section': 'vehicles'}
+        row.update(cells)
+        out = StringIO()
+        csv.writer(out).writerow([name, *(row.get(key, '') for key in SHEET_COLUMNS[1:])])
+        return out.getvalue().strip()
+
+    def test_an_old_sheet_without_the_new_columns_still_files(self):
+        # Typing teams keep exports they made last month. A missing column reads as blank, which is
+        # "not stated" rather than a refusal and rather than a zero on the row.
+        report, _ = self.run_command(self.sheet(
+            'Sunco 5L,Sunco,Cooking Oil,food,,,1 year,yes', header=OLD_HEADER), apply=True)
+        self.assertIn('filed 1 row(s)', report)
+        row = MasterProduct.objects.get(name='Sunco 5L')
+        self.assertIsNone(row.warranty_months)
+        self.assertEqual(row.fitments.count(), 0)
+        self.assertEqual(row.default_warranty, '1 year')
+
+    def test_the_new_columns_file_a_maker_a_fit_and_a_month_count(self):
+        report, _ = self.run_command(self.sheet(
+            self.part(fits='TVS > King', warranty='6 months', warranty_months='6')), apply=True)
+        self.assertIn('filed 1 row(s)', report)
+        row = MasterProduct.objects.get(name='Brake Shoe')
+        self.assertEqual(row.warranty_months, 6)
+        self.assertEqual(row.default_warranty, '6 months')
+        self.assertEqual(row.brand_ref_id, Brand.objects.get(name='TVS').pk)
+        self.assertEqual([fit.fitment_target_id for fit in row.fitments.all()], [self.tvs.pk])
+
+    def test_several_fits_in_one_cell_come_in_as_claims_not_as_one_model(self):
+        report, _ = self.run_command(self.sheet(
+            self.part(fits='TVS > King; TVS > Boxer > BM 150')), apply=True)
+        self.assertIn('filed 1 row(s)', report)
+        row = MasterProduct.objects.get(name='Brake Shoe')
+        # Each cell claims the node it names, which is the deepest word in the branch: the shoe fits
+        # the BM 150 engine, not the Boxer model that happens to sit above it.
+        self.assertEqual(
+            sorted(fit.fitment_target.name for fit in row.fitments.all()), ['BM 150', 'King'])
+        # The audit entry carries the claims it filed with, so a dispute reads one line rather than
+        # three, and the daily cap charges one edit rather than one per fit.
+        created = row.edits.get(action='created')
+        self.assertEqual(sorted(created.after['fitments']), ['TVS > Boxer > BM 150', 'TVS > King'])
+
+    def test_a_fit_typed_without_its_root_make_still_resolves(self):
+        # A price list says "Boxer BM 150", or plain "BM 150", and never the make above it. Every suffix
+        # of the branch names the same part, so the sheet is not asked to repeat ancestry it does not
+        # state — the whole branch still works too, and a word two branches share is refused below.
+        report, _ = self.run_command(self.sheet(
+            self.part(fits='Boxer BM 150'), self.part(name='Clutch Plate', fits='BM 150')), apply=True)
+        self.assertIn('filed 2 row(s)', report)
+        for name in ('Brake Shoe', 'Clutch Plate'):
+            row = MasterProduct.objects.get(name=name)
+            self.assertEqual([fit.fitment_target_id for fit in row.fitments.all()], [self.boxer.pk])
+
+    def test_a_fit_nobody_filed_is_refused_with_the_door_that_files_it(self):
+        report, _ = self.run_command(self.sheet(self.part(fits='Toyota > Hiace')), apply=True)
+        self.assertIn('no fit filed as "Toyota > Hiace"', report)
+        self.assertIn('Catalogue → Fitments', report)
+        self.assertEqual(MasterProduct.objects.count(), 0)
+        # The invention the whole rule exists to stop.
+        self.assertEqual(FitmentTarget.objects.filter(name='Hiace').count(), 0)
+
+    def test_a_maker_nobody_filed_is_refused_rather_than_written(self):
+        report, _ = self.run_command(self.sheet('Mti wa kweli,Maua,Cooking Oil,food,,,'), apply=True)
+        self.assertIn('no maker filed as "Maua"', report)
+        self.assertEqual(Brand.objects.filter(name='Maua').count(), 0)
+        self.assertEqual(MasterProduct.objects.count(), 0)
+
+    def test_a_fit_borrowed_from_another_vertical_is_refused(self):
+        filed_fits(self.food, 'Sunco', 'Five Litre')
+        report, _ = self.run_command(self.sheet(self.part(fits='Sunco > Five Litre')), apply=True)
+        # The branch exists, so the refusal says "not here" rather than "not filed" — the first sends a
+        # typist to another vertical's list, the second to a lead.
+        self.assertIn('no fit filed as "Sunco > Five Litre" in "vehicles"', report)
+        self.assertEqual(MasterProduct.objects.count(), 0)
+
+    def test_a_word_two_branches_share_needs_the_branch_written(self):
+        filed_fits(self.vehicles, 'Bajaj', 'King')
+        report, _ = self.run_command(self.sheet(self.part(fits='King')), apply=True)
+        # "King" is filed twice in this vertical, under two makes. Guessing one would put a brake shoe
+        # on a bike it was never judged for, so the sheet is asked which branch it means.
+        self.assertIn('"King" is filed 2 ways', report)
+        self.assertIn('TVS > King', report)
+        self.assertIn('Bajaj > King', report)
+        self.assertEqual(MasterProduct.objects.count(), 0)
+
+    def test_a_year_in_words_counts_as_twelve_months(self):
+        # "mwaka 1" is how the carton states it; refusing that would only teach a typist to type 12
+        # without understanding what the number is for.
+        report, _ = self.run_command(self.sheet(
+            'Sunco 5L,Sunco,Cooking Oil,food,,,mwaka 1,12,,'), apply=True)
+        self.assertIn('filed 1 row(s)', report)
+        self.assertEqual(MasterProduct.objects.get(name='Sunco 5L').warranty_months, 12)
+
+    def test_a_warranty_cell_that_is_not_a_count_is_refused(self):
+        report, _ = self.run_command(self.sheet(
+            'Sunco 5L,Sunco,Cooking Oil,food,,,1 year,mwaka mbili,,'), apply=True)
+        self.assertIn('not a count of months', report)
+        self.assertEqual(MasterProduct.objects.count(), 0)
+
+    def test_a_blank_warranty_column_stays_blank_rather_than_zero(self):
+        report, _ = self.run_command(self.sheet(
+            'Sunco 5L,Sunco,Cooking Oil,food,,,1 year,,,'), apply=True)
+        self.assertIn('filed 1 row(s)', report)
+        self.assertIsNone(MasterProduct.objects.get(name='Sunco 5L').warranty_months)
+
+    def test_a_sheet_cannot_add_the_vocabularies_it_names(self):
+        # The invariant the category column already holds, now over the whole sheet: after any import,
+        # no maker and no fit appeared that a lead did not file first.
+        filed_makers('Mwangalia')
+        before = (Brand.objects.count(), FitmentTarget.objects.count())
+        self.run_command(self.sheet(
+            'Sunco 5L,Sunco,Cooking Oil,food,,,,,,,,"Mwangalia > Gold"',
+            'Bobs 1kg,Bobs,Sugar & Salt,food,,,,,,,Bajaj'), apply=True)
+        self.assertEqual((Brand.objects.count(), FitmentTarget.objects.count()), before)

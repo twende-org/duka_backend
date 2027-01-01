@@ -11,23 +11,26 @@ Copy [catalog-template.csv](catalog-template.csv) into Google Sheets
 | Column | What goes in it | Swahili |
 | --- | --- | --- |
 | `name` | The product as a customer would read it. **Required.** | Jina |
-| `brand` | The maker. Leave blank only if the product has none. | Chapa |
+| `brand` | The maker, spelled as a lead filed it. Blank if the product has none. | Chapa |
 | `category` | The shelf word, exactly as listed. **Required.** | Kundi |
 | `section` | The vertical: `food`, `electronics`, `fashion`, … | Sehemu |
 | `barcode` | The code on the packet. Blank is fine. **Never guess one.** | Kodi |
 | `image_url` | A link to a photo, if there is one. | Picha |
 | `warranty` | e.g. `1 year`, `6 months`. Leave blank for groceries. | Dhamana |
+| `warranty_months` | The same promise counted: `12`. Optional; blank means not stated. | Miezi |
 | `requires_imei` | `yes` only for phones and anything with an IMEI. | IMEI |
 | `sizes` | Optional. Every size this one product comes in. | Saizi |
 | `colours` | Optional. Every colour it comes in. | Rangi |
+| `fits` | Optional. What it fits — `Toyota > Hiace; Boxer BM 150`. **A model never goes in `sizes`.** | Inalingana na |
 
 Example rows:
 
 ```csv
-name,brand,category,section,barcode,image_url,warranty,requires_imei,sizes,colours
-Sunco Cooking Oil,Sunco,Cooking Oil,food,6001234567899,,1 year,,1L · 2L · 5L,
-Fresh Pilot Lake Milk,Pilot Lake,Dairy,food,,,,,500ml · 1L,
-Tecno Spark 20,Tecno,Smartphones,electronics,,https://example.com/spark20.jpg,1 year,yes,64GB · 128GB,bluu · nyeupe
+name,brand,category,section,barcode,image_url,warranty,warranty_months,requires_imei,sizes,colours,fits
+Sunco Cooking Oil,Sunco,Cooking Oil,food,6001234567899,,1 year,12,,1L · 2L · 5L,,
+Fresh Pilot Lake Milk,Pilot Lake,Dairy,food,,,,,,500ml · 1L,,
+Tecno Spark 20,Tecno,Smartphones,electronics,,https://example.com/spark20.jpg,1 year,12,yes,64GB · 128GB,bluu · nyeupe,
+Tvs King Drum Brake Shoe,TVS,Vehicle Parts,vehicles,,,6 months,6,,,,TVS > King
 ```
 
 ## One row per product, not per size
@@ -61,6 +64,22 @@ If the product's word is missing, ask a catalogue lead to add it in the catalog 
 Leads can also see the words that rows already use but nobody has listed:
 
     python manage.py propose_catalog_words --section food
+
+## Only makers and fits a lead has filed
+
+`brand` and `fits` are vocabularies, not free text. The catalogue's own lists answer a shop's
+"what oil comes in 5L?" and "what fits a Hiace?", so a row may only point at a maker or a branch that
+already exists — filed by a lead at **Catalogue → Brands** and **Catalogue → Fitments**. A sheet cannot
+add either: two hundred typed rows is not two hundred decisions about the words a thousand shops
+inherit, and an invented maker or model looks exactly like a real one in every picker afterwards.
+
+So a row naming `Pilot` when no lead filed Pilot is **refused**, and the report names the word and the
+door that files it. Ask a lead to file it, then re-run the sheet: the rows already filed come back as
+duplicates, which is the point — nothing is written twice.
+
+This is also why a model never goes in `sizes`. A size is what a product is (*XL, 38T, STD, 5L*); a fit
+is what it is for (*Boxer, Hiace, A15*). Filed together, the size picker for a drum brake offers bike
+models, and nothing can answer "what fits a Hiace" at all.
 
 ## The three runs
 

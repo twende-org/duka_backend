@@ -1,1 +1,1 @@
-name,brand,category,section,barcode,image_url,warranty,requires_imei,sizes,colours
+name,brand,category,section,barcode,image_url,warranty,warranty_months,requires_imei,sizes,colours,fits

@@ -26,7 +26,7 @@ from apps.products.catalog_fields import (
 )
 from apps.products.models import CatalogCategory, CatalogEdit, CatalogSection, MasterProduct
 from apps.products.services import catalog_snapshot, catalog_variant_clash
-from apps.products.tests.helpers import catalog
+from apps.products.tests.helpers import catalog, filed_makers
 from apps.users.models import User
 
 SHEET_HEADER = ('name,brand,category,section,barcode,image_url,warranty,requires_imei,'
@@ -233,6 +233,9 @@ class SpreadsheetDoorTests(TestCase):
 
     def setUp(self):
         self.typist = curator('variant-sheet', 'food')
+        # Both makers this class types are filed first: the sheet door refuses a brand nobody listed, and
+        # this class is about the size columns rather than about that rule.
+        filed_makers('Dawid', 'Sunco')
         self.tmp = TemporaryDirectory()
 
     def tearDown(self):

@@ -14,9 +14,10 @@ from unittest.mock import patch
 from django.core.cache import cache
 from apps.core.catalog_policy import CURATOR_DAILY_WRITE_CAP, writes_left_today
 from apps.products.models import (
-    Brand, CatalogCategory, CatalogEdit, CatalogSection, FitmentTarget, MasterProduct,
+    Brand, CatalogAiDraft, CatalogCategory, CatalogEdit, CatalogSection, FitmentTarget, MasterProduct,
 )
 from apps.products import catalog_sheet
+from apps.products.services import record_ai_drafts
 from apps.products.tests.helpers import catalog, filed_fits, filed_makers
 from apps.users.models import User
 from django.test import TestCase
@@ -393,3 +394,66 @@ class SubmitBudgetTests(SheetApiTests):
                          {'filed': 2, 'filedByHand': 2, 'filedFromPhoto': 0, 'asksWritten': 0,
                           'alreadyFiled': 0, 'waitingOnLead': 1, 'refused': 1,
                           'duplicateInSheet': 1})
+
+
+class SubmitRateTests(SheetApiTests):
+    """Which rate each filed line is counted at, which is the platform's record's answer.
+
+    Typing pays full and a shelf photo pays half, so the whole question these five tests answer is whether
+    the desk can talk its way out of the cheaper rate. It cannot: the draft log decides on its own, the
+    ``filedViaAi`` tick can only widen the photo rate to lines the fingerprint missed, and it has no power
+    over a line the log already matches.
+    """
+
+    def photographed(self, *names, brand='Sunco'):
+        """Stand in for the camera having read these products off a shelf."""
+        record_ai_drafts(self.typist, [
+            {'brand': brand, 'name': name, 'sectionKey': 'food'} for name in names
+        ])
+
+    def rates(self, response):
+        return (response.data['payout']['hand'], response.data['payout']['photo'])
+
+    def test_a_line_the_draft_log_matches_is_photo_rate_while_the_desk_says_nothing(self):
+        # Silence is not a claim to the dearer rate. The match is against what the platform itself handed out,
+        # so a typist who simply never ticks the box still gets counted at half.
+        self.photographed('Sunco 5L')
+        response = self.submit(line(name='Sunco 5L', category='Cooking Oil', brand='Sunco'))
+        self.assertEqual(self.rates(response), (0, 1))
+        self.assertTrue(MasterProduct.objects.get().filed_via_ai)
+
+    def test_the_declaration_prices_a_corrected_line_at_the_photo_rate(self):
+        # The model read a shelf, the typist typed the name the way the box spells it, and no fingerprint
+        # survives the retyping. Their word for it is the only evidence there is, and it moves the row down.
+        self.photographed('Sunco Cooking Oil 20 Litres')
+        response = self.submit(line(name='Sunco 5L', category='Cooking Oil', brand='Sunco'),
+                               filedViaAi=True)
+        self.assertEqual(self.rates(response), (0, 1))
+        self.assertTrue(MasterProduct.objects.get().filed_via_ai)
+
+    def test_that_same_line_without_the_declaration_is_counted_as_typing(self):
+        # The pair to the test above: nothing about the file changed but the tick, so the tick is what moved
+        # the line. A rate the desk cannot reach would make the declaration a decoration.
+        self.photographed('Sunco Cooking Oil 20 Litres')
+        response = self.submit(line(name='Sunco 5L', category='Cooking Oil', brand='Sunco'))
+        self.assertEqual(self.rates(response), (1, 0))
+        self.assertFalse(MasterProduct.objects.get().filed_via_ai)
+
+    def test_a_declaration_with_no_draft_behind_it_prices_nothing(self):
+        # A price list typed from paper has no model call behind it. The tick cannot manufacture the record
+        # it claims, so the sheet files at the full rate and no draft row appears in the log.
+        response = self.submit(line(name='Sunco 5L', category='Cooking Oil', brand='Sunco'),
+                               filedViaAi=True)
+        self.assertEqual(self.rates(response), (1, 0))
+        self.assertFalse(MasterProduct.objects.get().filed_via_ai)
+        self.assertEqual(CatalogAiDraft.objects.count(), 0)
+
+    def test_the_line_report_carries_the_rate_it_was_filed_at(self):
+        # The desk shows the split, so it reads it off the answer rather than off its own tick: a typist who
+        # declared a photo sheet the log could not see has to be told which lines landed as typing.
+        response = self.submit(line(name='Sunco 5L', category='Cooking Oil', brand='Sunco'),
+                               filedViaAi=True)
+        self.assertEqual([entry['filedViaAi'] for entry in response.data['lines']], [False])
+        self.assertEqual((response.data['counts']['filedByHand'],
+                          response.data['counts']['filedFromPhoto']), (1, 0))
+

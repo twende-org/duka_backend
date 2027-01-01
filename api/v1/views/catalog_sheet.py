@@ -199,8 +199,9 @@ class CatalogSheetPreviewView(CatalogSheetView):
 class CatalogSheetSubmitView(CatalogSheetView):
     """``POST /api/v1/catalog/sheet/submit/`` -> the same grid, filed, with a per-line outcome.
 
-    Body: ``{section, headers, rows, asks?: [{"kind": "brand", "value": "Sunco"}]}`` — the grid that was
-    previewed, plus the ask candidates the desk actually ticked.
+    Body: ``{section, headers, rows, asks?: [{"kind": "brand", "value": "Sunco"}], filedViaAi?: bool}`` — the
+    grid that was previewed, plus the ask candidates the desk actually ticked and its claim that the list was
+    typed off photos rather than read out of a spreadsheet somebody else made.
 
     Three promises, each one a way a bulk write goes wrong:
 
@@ -223,6 +224,11 @@ class CatalogSheetSubmitView(CatalogSheetView):
         catalog_sheet.apply_budget(judged, left)
         filable = [verdict for verdict in judged['rows'] if verdict['status'] in FILING]
         ticked = _ticked_asks(request, catalog_sheet.ask_candidates(judged['rows'], section))
+        # The desk's claim that the whole list was typed off shelf photos. It travels to ``came_from_ai`` as
+        # a hint and nothing more: a row the platform's own drafts still match stays at the photo rate with
+        # the box unchecked, so the declaration can never buy back the dearer rate.
+        declared = (isinstance(request.data, dict)
+                    and bool(first_param(request.data, 'filedViaAi', 'filed_via_ai')))
         # The three indexes the write path needs, each built from the same read the judge made: a row is
         # filed under the word, maker and branch the verdict named, with no second lookup to disagree.
         words = {str(word.pk): word for word in vocab['words']}
@@ -235,7 +241,7 @@ class CatalogSheetSubmitView(CatalogSheetView):
         with transaction.atomic():
             for verdict in filable:
                 outcome = self._file(request.user, verdict, words=words, makers=makers,
-                                     nodes=nodes, ticked=ticked, counts=counts)
+                                     nodes=nodes, ticked=ticked, counts=counts, declared=declared)
                 outcomes.append(outcome)
                 # Re-reading the cap per row would be a query per row for a number only this loop changes.
                 if outcome['status'] == 'filed' and left > 0:
@@ -265,7 +271,7 @@ class CatalogSheetSubmitView(CatalogSheetView):
         return {str(node.pk): node
                 for node in FitmentTarget.objects.filter(pk__in=wanted, is_active=True)}
 
-    def _file(self, user, verdict, *, words, makers, nodes, ticked, counts) -> dict:
+    def _file(self, user, verdict, *, words, makers, nodes, ticked, counts, declared=False) -> dict:
         """One filable line into one pending row, plus the asks the desk ticked for it.
 
         An outcome is returned rather than an exception raised: a sheet that files 149 of 150 lines is a
@@ -276,9 +282,11 @@ class CatalogSheetSubmitView(CatalogSheetView):
         # a write path that re-looked-up the word could file a row the report never promised.
         word = words[brief['categoryId']]
         maker = makers.get(brief.get('brandRef'))
-        # The platform's own record decides, never the payload's word for it: a row a model read is worth
-        # half, and the one who benefits from denying that is the person typing it.
-        via_ai = came_from_ai(user, brief.get('brand'), brief.get('name'))
+        # The platform's own draft record decides which rows a model read: a row it matches is worth half even
+        # when the desk declares nothing, so the dearer rate cannot be won back by keeping quiet. The
+        # declaration only widens that to the whole sheet, for the typist who corrected the model's spelling
+        # line by line and left no fingerprint to match.
+        via_ai = came_from_ai(user, brief.get('brand'), brief.get('name'), declared=declared)
         try:
             with transaction.atomic():
                 row = MasterProduct.objects.create(

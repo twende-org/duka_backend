@@ -1,13 +1,15 @@
-from django.db.models import BooleanField, Count, Exists, Min, OuterRef, Q, QuerySet, Sum, Value
+from django.db.models import BooleanField, Count, Exists, Min, OuterRef, Prefetch, Q, QuerySet, Sum, Value
 from django.db.models.functions import Coalesce, Length, Trim
+from django.db.models.query import prefetch_related_objects
 
 # pyrefly: ignore [missing-import]
 from apps.core.search import SearchField, search_queryset
 # pyrefly: ignore [missing-import]
-from apps.products.catalog_fields import clean_variant_options, variant_key_part
+from apps.products.catalog_fields import ask_fold, clean_variant_options, fitment_key, variant_key_part
 # pyrefly: ignore [missing-import]
 from apps.products.models import (
-    CatalogCategory, CatalogEdit, CatalogSection, MasterProduct, Product,
+    CatalogCategory, CatalogEdit, CatalogSection, FitmentTarget, MasterProduct,
+    MasterProductCompatibility, Product,
 )
 # pyrefly: ignore [missing-import]
 from apps.shops.models import Shop
@@ -63,13 +65,20 @@ def get_public_products(*, shop: Shop) -> QuerySet[Product]:
 
 
 def search_public_products(*, query: str = '', category: str = None,
-                           shop: Shop = None):
+                           shop: Shop = None, fits: FitmentTarget = None):
     """Cross-shop storefront search over approved shops' directory products.
 
     Shares every gate with ``get_public_products`` (the shop is platform-approved
     and the product is published to the directory), so search can never surface a
     row the storefront itself would hide. Meaningful queries come back as a
     ranked list; an empty query falls through to browse order (newest first).
+
+    ``fits`` narrows that to the shelves the catalogue filed against one vehicle or
+    device, the whole branch beneath it included. It is a filter on the row's own
+    ``master_product`` link, so a shop's price and stock still come from its own
+    inventory rows and nothing about another shop is read. Claims only, no review
+    gate: a customer's "for a Boxer" must not empty a shop's shelf because a lead
+    has not audited the catalogue row behind it.
     """
     products = (
         Product.objects.filter(shop__isPublic=True, publish_to_directory=True, is_active=True)
@@ -84,6 +93,9 @@ def search_public_products(*, query: str = '', category: str = None,
         products = products.filter(shop=shop)
     if category:
         products = products.filter(category__name__iexact=category)
+    if fits is not None:
+        products = products.filter(
+            master_product_id__in=fitment_claimed_master_ids(fits))
     return search_queryset(products, query, PRODUCT_SEARCH_FIELDS)
 
 
@@ -142,8 +154,13 @@ def _apply_lane_filter(products, *, niche: str = None, niches: list = None):
     return products
 
 
+#: How many fitment branches the picker's rail offers. A merchant picks a fit by reading it, and the
+#: makes with the most filed parts are the ones worth a tap; the rest are reachable by search.
+FITMENT_FACET_LIMIT = 12
+
+
 def catalog_facets(*, shop: Shop = None, niche: str = None, niches: list = None):
-    """Category and brand counts for the slice a picker is about to browse.
+    """Category, brand and fitment counts for the slice a picker is about to browse.
 
     Counts are taken over the whole lane, never over the rows a page happens to
     have loaded: a filter rail assembled from fetched rows changes shape as the
@@ -177,6 +194,11 @@ def catalog_facets(*, shop: Shop = None, niche: str = None, niches: list = None)
         for section in CatalogSection.objects.filter(
             key__in=lane_keys, is_active=True).order_by('sort_order')
     ]
+    # The fits a merchant can actually filter by, counted the way their filter answers: a rail offering
+    # "Bajaj" that returns nothing is worse than no rail, and a rail showing the rows filed at that level
+    # alone is a number its own tap contradicts. Counted over the lane like the other two rails, so it
+    # does not shrink as the merchant scrolls.
+    fit_rails = _fitment_rails(products.filter(review_status='approved').values('pk'))
     return {
         'categories': [
             {
@@ -187,9 +209,59 @@ def catalog_facets(*, shop: Shop = None, niche: str = None, niches: list = None)
             for row in categories
         ],
         'brands': [{'name': row['brand'], 'count': row['count']} for row in brands],
+        'fits': fit_rails,
         'lanes': lanes,
         'rows': products.count(),
     }
+
+
+def _fitment_rails(approved_ids) -> list:
+    """The branches a ``fits`` filter can answer with, each counted with everything filed beneath it.
+
+    The number on a rail has to be the number its filter returns. A ``fits`` filter returns the branch
+    plus its subtree, because a fit is filed at the level the box states and a merchant asks with the
+    word on their gate — so a count taken straight off the claim rows would print "Bajaj 3" over the
+    forty rows tapping it shows, and a rep would read the rail as the lane being broken.
+
+    Rolled up the parent chain in Python: the table is a platform vocabulary of a few hundred rows, the
+    SQL spelling of that walk differs between the SQLite file the desk runs on and the Postgres the CI
+    job rehearses, and this is a read a merchant makes every time they open the picker.
+    """
+    direct = {
+        row['fitment_target_id']: row['count']
+        for row in MasterProductCompatibility.objects.filter(
+            master_product_id__in=approved_ids, fitment_target__is_active=True,
+        ).values('fitment_target_id').annotate(count=Count('master_product', distinct=True))
+    }
+    if not direct:
+        return []
+
+    # One read of the live tree is enough to roll every count upward: each target's parent, in filing
+    # order for the tie-break. A claim on a branch whose parent was switched off stops there, because a
+    # dead make is not something to offer a merchant a tap on.
+    nodes = {
+        row['pk']: row for row in FitmentTarget.objects.filter(is_active=True).values(
+            'pk', 'parent_id', 'sort_order', 'name')
+    }
+    totals = {pk: 0 for pk in nodes}
+    for target_id, count in direct.items():
+        walked = set()
+        node = target_id
+        while node in totals and node not in walked:
+            totals[node] += count
+            walked.add(node)
+            node = nodes[node]['parent_id']
+
+    ranked = sorted(
+        (pk for pk, count in totals.items() if count),
+        key=lambda pk: (-totals[pk], nodes[pk]['sort_order'], nodes[pk]['name']),
+    )[:FITMENT_FACET_LIMIT]
+    carries = {
+        target.pk: target
+        for target in FitmentTarget.objects.filter(pk__in=ranked).select_related(
+            'parent__parent__parent')
+    }
+    return [{**fitment_payload(carries[pk]), 'count': totals[pk]} for pk in ranked if pk in carries]
 
 
 #: How many brand names one typing of the brand box is answered with: enough to recognise
@@ -315,6 +387,37 @@ def variant_suggestions(rows, kind: str = 'size', q: str = '',
     return ranked[:limit]
 
 
+def variant_line_id(product) -> str | None:
+    """The catalogue variant this shelf line is, as a ``MasterProductVariant`` id — or nothing.
+
+    A merchant's row names its size and its colour in two columns; the variant table holds one dimension
+    per row. So a shelf stocked "30L, red" answers with the 30L row — the one carrying its own barcode and
+    the chip a rep taps first. The colour only decides the answer when the row named no size, which is how
+    a fabric shop's shelf still points at something.
+
+    ``None`` is the common case rather than a failure: a product a merchant typed themselves has no
+    catalogue link, and a bucket the catalogue never filed has no row to be. Both stay the shelf they
+    were, and the screen simply has nothing to badge.
+
+    Reads the prefetched list when a caller supplied one under ``catalog_variants`` — a products page then
+    costs one query for the whole page — and falls back to the row's own read otherwise.
+    """
+    master = getattr(product, 'master_product', None)
+    if master is None:
+        return None
+    rows = getattr(master, 'catalog_variants', None)
+    if rows is None:
+        rows = list(master.variants.filter(is_active=True))
+    for key in (product.size_key or variant_key_part(product.size or ''),
+                product.colour_key or variant_key_part(product.color or '')):
+        if not key:
+            continue
+        hit = next((row for row in rows if row.value_key == key), None)
+        if hit is not None:
+            return str(hit.pk)
+    return None
+
+
 def _category_labels(products) -> dict:
     """Swahili label for each word the sliced rows carry, keyed lowercase.
 
@@ -337,6 +440,7 @@ def _category_labels(products) -> dict:
 def search_master_products(*, query: str = '', niche: str = None,
                            niches: list = None,
                            category_name: str = None, brand: str = None,
+                           fits: FitmentTarget = None,
                            shop: Shop = None):
     """Catalogue browse/search behind the tap-to-add picker.
 
@@ -352,6 +456,10 @@ def search_master_products(*, query: str = '', niche: str = None,
     shop's own lanes); without one, ``shop`` resolves its lanes from the section
     table — see :func:`catalog_lanes_for_shop`.
 
+    ``fits`` narrows the answer to the rows that fit that branch of the fitment tree or anything filed
+    under it, which is the whole reason the tree exists: a rep stocking parts for a customer's bike
+    searches by the bike on their gate, and a row named ``Brake Shoe`` says nothing about it.
+
     Returns a queryset for a browse (no meaningful ``query``) and a ranked list
     for a search, exactly like :func:`apps.core.search.search_queryset`; callers
     must pass the result straight to the paginator, which accepts both.
@@ -366,6 +474,8 @@ def search_master_products(*, query: str = '', niche: str = None,
         products = products.filter(category_name__iexact=category_name)
     if brand:
         products = products.filter(brand__iexact=brand)
+    if fits is not None:
+        products = products.filter(pk__in=fitting_master_ids(fits))
 
     if shop is not None:
         products = products.annotate(
@@ -478,15 +588,17 @@ def catalog_coverage() -> list:
     # one size to add, and a panel that says "4 asks" where the queue holds one line sends a curator to
     # file 20L four times. Grouped in Python because the value lives inside the edit's JSON snapshot,
     # and a JSON path aggregate is the kind of SQL that works on one of the two databases this project
-    # runs. The fold is the one the shelf's own keys use, so "20L" and "lita 20" merge here exactly as
-    # they merge on the shelf.
+    # runs. It counts on the same stored key the queue groups on, so the number above the table and the
+    # lines below it are one rule — a maker asked twice under two word orders is one job here too.
     asking = {}
-    for vertical, row_id, kind, value in CatalogEdit.objects.filter(
+    for vertical, row_id, kind, value, stored in CatalogEdit.objects.filter(
         action='requested', status='open',
     ).annotate(vertical=vertical_key('master_product__')).values_list(
-        'vertical', 'master_product_id', 'after__kind', 'after__value'):
+        'vertical', 'master_product_id', 'after__kind', 'after__value', 'after__key'):
+        kind = kind or 'size'
+        value = str(value or '')
         asking.setdefault(vertical or '', set()).add(
-            (row_id, kind or 'size', variant_key_part(str(value or ''))))
+            (row_id, kind, stored or ask_fold(kind, value)))
 
     out = []
     for section in CatalogSection.objects.filter(is_active=True).order_by('sort_order', 'name'):
@@ -506,7 +618,7 @@ def catalog_coverage() -> list:
 
 
 def catalog_asks(status='open', shop_ids=None):
-    """The shops' size and colour requests, grouped into one line per thing to file.
+    """The shops' and typists' requests for a word the catalogue lacks, grouped into one line per job.
 
     A line here is a question a shop already paid for by stocking something the catalogue never
     offered. Grouping is by the catalogue row, the kind and the folded value, because that is the unit
@@ -514,8 +626,11 @@ def catalog_asks(status='open', shop_ids=None):
     lines makes it look like four decisions. Each line still names every shop, so a lead can see four
     trades want it rather than one rep asked twice.
 
-    The fold is ``variant_key_part`` — the one the shelf's key columns and the tap use — so the desk
-    cannot offer to file "20L" twice under "lita 20" and "20 Litres".
+    The grouping reads the ``key`` the writer folded and stored rather than folding the typed value
+    again here: a size is folded by the shelf's rule and a maker or a model by the vocabulary's, and a
+    desk that re-picked the rule by hand is a second definition of "one request" that can drift from
+    the dedupe — which would show one job as two lines. Asks written before the key was stored fall
+    back to :func:`ask_fold`.
 
     :param status: ``open``, ``answered``, ``refused``, or ``None`` to list every state
     :param shop_ids: ids to read the asks of, or ``None`` for every shop. The shop's own screen passes
@@ -544,7 +659,9 @@ def catalog_asks(status='open', shop_ids=None):
             # which groups these rows the same way.
             key = f'{kind}:'
         else:
-            key = f'{kind}:{variant_key_part(value)}'
+            # The stored key first, so the desk groups exactly what the writer deduped; the fold is
+            # only for the asks written before a key was kept.
+            key = f'{kind}:{payload.get("key") or ask_fold(kind, value)}'
         row_id = str(ask.master_product_id)
         # ``status`` belongs in the grouping key even though a caller usually filters by it already.
         # Asking is per shop, so a size one shop asked for and a lead refused can be asked again by the
@@ -603,3 +720,280 @@ def unfiled_rows() -> dict:
         'live': sum(stat['live'] for stat in stray),
         'keys': sorted(stat['vertical'] or '' for stat in stray),
     }
+
+
+#: How far below a target the fitment read walks. The trees are three levels today — make, model,
+#: engine — and one more leaves room for a year or a trim without inviting an unbounded walk.
+FITMENT_TREE_DEPTH = 4
+
+
+def fitment_subtree_ids(roots, depth: int = FITMENT_TREE_DEPTH) -> list:
+    """Every live target at or below these rows, walked a level at a time.
+
+    Walked in Python rather than with a recursive common table expression: the CI job rehearses Postgres
+    while the desk runs on a SQLite file, and the two spell recursion differently. A tree this shallow
+    costs a few indexed queries and answers the same on both.
+
+    The ``held`` set is what stops a mistyped parent chain (a row made its own grandparent) from looping
+    forever on a surface a merchant can reach; the depth cap is what stops it being slow.
+    """
+    held = set(roots)
+    frontier = list(held)
+    for _ in range(max(depth - 1, 0)):
+        frontier = [
+            pk for pk in FitmentTarget.objects.filter(
+                parent_id__in=frontier, is_active=True).values_list('pk', flat=True)
+            if pk not in held
+        ]
+        held.update(frontier)
+        if not frontier:
+            break
+    return list(held)
+
+
+def fitment_descendants(target, depth: int = FITMENT_TREE_DEPTH) -> list:
+    """This target and every live target filed under it."""
+    return fitment_subtree_ids([target.pk], depth=depth)
+
+
+def fitment_claimed_master_ids(target):
+    """Every catalogue row filed against this target or anything under it, as an id subquery.
+
+    The claim alone, with no judgement about the row: the merchant's own shelf read must not hide a
+    product they are standing next to because a lead has not audited the catalogue row it came from.
+    Each door keeps its own gates on the outside of this filter.
+    """
+    if target is None or not getattr(target, 'pk', None) or not target.is_active:
+        return MasterProduct.objects.none().values('pk')
+    return MasterProductCompatibility.objects.filter(
+        fitment_target_id__in=fitment_descendants(target),
+    ).values('master_product_id').distinct()
+
+
+def fitting_master_ids(target):
+    """The ids :func:`products_fitting` would return, shaped for another table's ``__in``.
+
+    A shop's shelf line and a storefront row are ``Product`` rows, so they cannot filter on a
+    ``MasterProduct`` queryset's own joins: a nested ``fitments__`` path there multiplies a product once
+    per fit, and the ``distinct`` that fixes it collides with the annotations the same read carries. An
+    id subquery narrows the outer queryset and changes its shape not at all.
+    """
+    claimed = fitment_claimed_master_ids(target)
+    return MasterProduct.objects.filter(
+        pk__in=claimed, is_active=True, review_status='approved',
+    ).values('pk')
+
+
+def products_fitting(target):
+    """The catalogue rows that fit this target, or anything filed beneath it.
+
+    The question the tables could never ask before: a shop owner searches by the bike on their gate,
+    not by the code a typist knew, so a brake shoe filed against ``Boxer`` has to answer for
+    ``Bajaj`` too. The whole subtree is read rather than the direct children, because a fit is filed
+    at the level the box states — a gasket kit against an engine, a cable against a model.
+
+    Two gates, both the picker's own: ``is_active`` (a row switched off is on nobody's shelf) and
+    ``review_status='approved'`` (a filing no lead has passed is not a promise a merchant can make
+    about a customer's vehicle). A fit nobody has confirmed yet is still returned on purpose —
+    ``is_verified`` records that a lead checked the pair, and an answer that waited on it would read
+    as an empty catalogue the week this opens.
+
+    An inactive target answers with nothing, which is the switch-off a curator expects the day a make
+    turns out to be another make's spelling.
+    """
+    return (
+        MasterProduct.objects.filter(pk__in=fitting_master_ids(target))
+        .select_related('category', 'section')
+        .order_by('brand', 'name')
+    )
+
+
+#: How many fitment branches one typed word is allowed to answer through. A word that matches a dozen
+#: targets ("GL", "200") is a curator's ambiguity, not a merchant's question, and a search that walked
+#: all twelve would rank a wall of unrelated parts above the branch they meant.
+FITMENT_WORD_LIMIT = 8
+
+
+def fitment_targets_named(word: str) -> list:
+    """Ids of the live targets this word names — the whole folded spelling before a partial one.
+
+    ``Hiace`` has to answer for the branch filed ``Hiace``, not be dragged through every target whose
+    name merely contains it, so the exact fold is tried first and a substring read only finds nothing.
+
+    A word with no letters in it names nothing on purpose. A till searching ``6181...``, a shelf code or
+    a price is the read that must not change shape, and ``icontains`` would happily match every branch
+    whose name carries those digits — "Galaxy A15" for a search of ``5``. A vehicle is spelled with
+    letters; a code is not.
+    """
+    typed = ' '.join((word or '').split())
+    if not typed or not any(char.isalpha() for char in typed):
+        return []
+    key = fitment_key(typed)
+    exact = list(FitmentTarget.objects.filter(
+        name_key=key, is_active=True).values_list('pk', flat=True))
+    if exact:
+        return exact
+    return list(FitmentTarget.objects.filter(
+        Q(name__icontains=typed) | Q(name_key__icontains=key), is_active=True,
+    ).values_list('pk', flat=True)[:FITMENT_WORD_LIMIT])
+
+
+def masters_fitting_word(word: str):
+    """Catalogue rows whose filed fits answer to this word, or ``None`` when the word names nothing.
+
+    ``None`` rather than an empty set is the whole point: a till scanning a barcode must not gain an
+    eighth filter arm, so the caller adds none and the read costs exactly what it cost before, plus one
+    indexed lookup on a table of a few hundred vocabulary rows.
+    """
+    roots = fitment_targets_named(word)
+    if not roots:
+        return None
+    return MasterProductCompatibility.objects.filter(
+        fitment_target_id__in=fitment_subtree_ids(roots),
+    ).values('master_product_id').distinct()
+
+
+def fitment_nodes(target) -> list:
+    """This target and the ancestors above it, leaf first, cut at :data:`FITMENT_TREE_DEPTH`.
+
+    One traversal for the label and the depth check so the two cannot disagree about how deep a
+    branch runs. The cap is not just tidiness: every caller loads exactly that many parents with a
+    join, so reading one further up the chain would be a query per row — and a tree filed deeper than
+    the ceiling through the admin loses its root from the label rather than hanging the page.
+    """
+    nodes = [target]
+    for _ in range(FITMENT_TREE_DEPTH - 1):
+        parent = nodes[-1].parent
+        if parent is None:
+            break
+        nodes.append(parent)
+    return nodes
+
+
+def fitment_depth(target) -> int:
+    """How deep this target sits: a make is 1, its model 2, that model's engine 3."""
+    return len(fitment_nodes(target))
+
+
+def fitment_path(target, sep: str = ' > ') -> str:
+    """Root first, so a branch of the tree reads as one name: ``Bajaj > Boxer > Boxer BM 150``.
+
+    A bare ``GL`` is not an answer. Toyota filed it and Mercedes filed it, and a picker showing both
+    as ``GL`` asks a merchant to guess which vehicle the brake shoe is for — the mistake the tree
+    exists to remove, restated one screen later. So the ancestry travels with the label, and the
+    search surface can say "what fits a Hiace" without a client rebuilding the tree to draw it.
+    """
+    return sep.join(node.name for node in reversed(fitment_nodes(target)))
+
+
+def fitment_payload(target) -> dict:
+    """One fitment target as a picker needs it: its own name, who it hangs under, the whole path.
+
+    ``parent_id`` is the id, not the name, because the desk walks the tree one tap at a time — it
+    asks for the children of whatever the curator just opened — while ``full_path`` is what it draws.
+    """
+    return {
+        'id': str(target.pk),
+        'name': target.name,
+        'target_type': target.target_type,
+        'parent_id': str(target.parent_id) if target.parent_id else None,
+        'full_path': fitment_path(target),
+    }
+
+
+def product_fit_payload(fit) -> dict:
+    """One product's claim on a target: the target, its branch, and what the claim itself says.
+
+    Built here rather than in each serializer so the merchant picker and the curation desk cannot
+    drift apart on what a fit looks like — the two surfaces are meant to show the same fact, and a
+    lead who confirms a fit in one place expects it to have moved in the other.
+    """
+    return {
+        **fitment_payload(fit.fitment_target),
+        'fit_note': fit.fit_note,
+        'is_verified': fit.is_verified,
+    }
+
+
+def maker_summary(brand) -> dict:
+    """The maker a row folds onto, small enough to sit inside a product payload.
+
+    ``brand_type`` travels with it because it is the part a merchant may repeat to a customer: the
+    same "Bosch" on a box is a different promise depending on whether the row says genuine or copy.
+    """
+    return {'id': str(brand.pk), 'name': brand.name, 'brand_type': brand.brand_type}
+
+
+def _fitment_claims(**filters):
+    """The claim rows a page of fits is rendered from, in the order a picker draws them.
+
+    One definition because two surfaces read the same fact: the desk shows a catalogue row's fits and a
+    shop's till shows the fits of the row its shelf came from. Built fresh per call — a ``Prefetch``
+    carries its queryset, and one object reused across two queries in a request is a bug waiting for
+    nested prefetching.
+    """
+    return (
+        MasterProductCompatibility.objects
+        .select_related('fitment_target__parent__parent__parent')
+        .order_by('fitment_target__sort_order', 'fitment_target__name')
+        .filter(**filters)
+    )
+
+
+def _fitments_prefetch():
+    """The join that lets a page of catalogue rows render their fits without asking again.
+
+    Deep enough to reach the root of a :data:`FITMENT_TREE_DEPTH`-deep tree, and ordered by the
+    target rather than by the date the claim was filed, because the desk reads the list as "what does
+    this fit", not as a log.
+    """
+    return Prefetch('fitments', queryset=_fitment_claims())
+
+
+def shop_fits_prefetch():
+    """The same join reaching a page of *shop* rows, which hang one step further away.
+
+    ``Product`` has no fits of its own — a fit is a catalogue claim — so the till's read goes through
+    the row the shelf was tapped in from. Without it a till showing 240 products asks 240 questions.
+    Cached under its own name rather than over ``fitments`` so a row served to both serializers at once
+    still answers the catalogue desk's own read.
+    """
+    return Prefetch('master_product__fitments', queryset=_fitment_claims(),
+                    to_attr='catalog_fit_claims')
+
+
+def product_fit_lines(product) -> list:
+    """The fits of the catalogue row this shop's shelf came from, in the picker's own shape.
+
+    Read-only and derived: a merchant cannot file a fit, and the words have to travel with the product
+    for "what have I got for a Boxer" to answer from the list the till already fetched, instead of
+    costing a round trip per keystroke. A product the shop typed itself has no master row and therefore
+    no fits.
+    """
+    master = getattr(product, 'master_product', None)
+    if master is None:
+        return []
+    claims = getattr(master, 'catalog_fit_claims', None)
+    if claims is None:
+        # Not prefetched — a detail read, or a caller that forgot. One query for the one row.
+        claims = list(_fitment_claims(master_product=master))
+    return [product_fit_payload(fit) for fit in claims]
+
+
+def with_catalog_refs(queryset):
+    """A ``MasterProduct`` queryset that arrives carrying each row's maker and its fits."""
+    return queryset.select_related('brand_ref').prefetch_related(_fitments_prefetch())
+
+
+def prefetch_catalog_refs(rows) -> list:
+    """Attach a page of catalogue rows' maker and fits, in two queries instead of two per row.
+
+    Both serializers render ``brandRef`` and ``fitments``, and the picker is the busiest read in the
+    app: 24 rows resolved one at a time is 48 round trips for columns a shop looks at once. This
+    works on a plain list rather than only a queryset because a ranked search returns instances the
+    view has already fetched, and the page has to be cheap whichever way it arrived.
+    """
+    rows = list(rows)
+    if rows:
+        prefetch_related_objects(rows, 'brand_ref', _fitments_prefetch())
+    return rows

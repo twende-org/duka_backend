@@ -22,14 +22,18 @@ from apps.core.assistant import AssistantError
 from apps.core.catalog_policy import writes_left_today
 from apps.products.catalog_ai import offered_words, prompt_words
 from apps.products.catalog_fields import (
-    FIELD_TYPES, HINT_MAX, MAX_FIELDS_PER_WORD, OPTION_MAX, UNIT_CHOICES, defaults_for,
+    FIELD_TYPES, HINT_MAX, MAX_FIELDS_PER_WORD, OPTION_MAX, UNIT_CHOICES, catalog_brand_key,
+    defaults_for,
 )
 from apps.products.models import (
-    CatalogAiDraft, CatalogCategory, CatalogEdit, CatalogSection, MasterProduct, Product,
+    Brand, CatalogAiDraft, CatalogCategory, CatalogCredit, CatalogEdit, CatalogSection,
+    FitmentTarget, MasterProduct, Product,
 )
 from apps.products.selectors import catalog_coverage, search_master_products
 from apps.products.services import bulk_tap_to_add_products
-from apps.products.tests.helpers import asked, catalog, make_shop, shop_with_branch
+from apps.products.tests.helpers import (
+    asked, catalog, filed_fits, filed_makers, make_shop, shop_with_branch,
+)
 from apps.users.models import User
 from django.db import connection
 from django.test import TestCase
@@ -324,6 +328,238 @@ class FilingRowsTests(CurationApiTests):
         big_queries, big_count = measure()
         self.assertEqual(big_count, 24)
         self.assertLessEqual(big_queries, small_queries + 2)
+
+
+class FitsAndMakerPickerTests(CurationApiTests):
+    """The filing desk claims fits and *asks* for vocabulary — it never writes the vocabulary.
+
+    Before this, the only box a curator had for "this fits a Hiace" was the size chips, so a typing
+    team filled them with model names: every shop's size picker for a brake shoe offered bikes, and the
+    question "what oil comes in 5L?" could not be answered at all, because the answer lived in a name.
+    These tests hold the replacement to four rules — a claim is a row the catalogue already holds, one
+    curator save is one write and one payday however many fits it carries, an unfiled word becomes a
+    question rather than a table row, and a save that says nothing about fits cannot erase them.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.vehicles = CatalogSection.objects.get(key='vehicles')
+        self.parts = CatalogCategory.objects.get(section=self.vehicles, name='Vehicle Parts')
+        self.fitter = curator('fitter', 'vehicles')
+        self.vehicle_lead = curator('vehicle-lead', 'vehicles', lead=True)
+        self.as_fitter = self.client_for(self.fitter)
+        self.as_vehicle_lead = self.client_for(self.vehicle_lead)
+        self.tvs = filed_makers('TVS')[0]
+        self.king = filed_fits(self.vehicles, 'TVS', 'King')
+        self.boxer = filed_fits(self.vehicles, 'TVS', 'Boxer', 'BM 150')
+        self.hiace = filed_fits(self.food, 'Toyota', 'Hiace')
+
+    def file_part(self, client=None, **extra):
+        extra.setdefault('name', 'Brake Shoe')
+        return self.create(client or self.as_fitter, category=str(self.parts.pk), **extra)
+
+    def row(self, response):
+        return MasterProduct.objects.get(pk=response.data['id'])
+
+    def claimed(self, row):
+        """The branches this row claims, as labels — the table's own order is by newest first."""
+        return sorted(fit.fitment_target.name for fit in row.fitments.all())
+
+    def test_a_filed_claim_is_a_compatibility_row_not_a_word_on_the_product(self):
+        response = self.file_part(fitmentIds=[str(self.king.pk), str(self.boxer.pk)])
+        self.assertEqual(response.status_code, 201, response.data)
+        row = self.row(response)
+        self.assertEqual(self.claimed(row), ['BM 150', 'King'])
+        # The typed name keeps its own words: the fit is a relation, so "Brake Shoe" still reads as
+        # the part rather than as "Brake Shoe Hiace", and a picker can still answer "what fits a King".
+        self.assertEqual(row.name, 'Brake Shoe')
+        self.assertEqual(sorted(fit['full_path'] for fit in response.data['fitments']),
+                         ['TVS > Boxer > BM 150', 'TVS > King'])
+
+    def test_one_save_files_one_edit_carrying_the_claims_on_both_sides(self):
+        # The trail has to show what the row claimed before the tap and after it, and it has to do it
+        # in one line — a second entry per fit would charge the daily ceiling for one curator edit.
+        row = self.row(self.file_part(fitmentIds=[str(self.king.pk)]))
+        created = row.edits.get(action='created')
+        self.assertEqual(created.after['fitments'], ['TVS > King'])
+        self.assertNotIn('fitments', created.before)
+
+        edited = self.as_fitter.patch(f'/api/v1/catalog/master-products/{row.pk}/',
+                                      {'fitmentIds': [str(self.boxer.pk)]}, format='json')
+        self.assertEqual(edited.status_code, 200, edited.data)
+        change = row.edits.filter(action='edited').first()
+        self.assertEqual(change.before['fitments'], ['TVS > King'])
+        self.assertEqual(change.after['fitments'], ['TVS > Boxer > BM 150'])
+        self.assertEqual(row.edits.exclude(action='edited').count(), 1)
+
+    def test_a_save_that_says_nothing_about_fits_cannot_erase_them(self):
+        # Half the desk patches one field: the barcode, the warranty. Absent is not "the picker is
+        # empty", and a form that forgot the field would otherwise quietly un-file every fit.
+        row = self.row(self.file_part(fitmentIds=[str(self.king.pk)]))
+        response = self.as_fitter.patch(f'/api/v1/catalog/master-products/{row.pk}/',
+                                        {'defaultWarranty': '6 months'}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self.claimed(row), ['King'])
+
+    def test_an_empty_picker_clears_every_claim(self):
+        row = self.row(self.file_part(fitmentIds=[str(self.king.pk), str(self.boxer.pk)]))
+        response = self.as_fitter.patch(f'/api/v1/catalog/master-products/{row.pk}/',
+                                        {'fitmentIds': []}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(row.fitments.count(), 0)
+        self.assertEqual(response.data['fitments'], [])
+
+    def test_a_claim_nobody_filed_is_refused_and_leaves_no_row(self):
+        before = FitmentTarget.objects.count()
+        response = self.file_part(fitmentIds=['not-a-fit'])
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('fitmentIds', response.data)
+        self.assertEqual(MasterProduct.objects.filter(name='Brake Shoe').count(), 0)
+        self.assertEqual(FitmentTarget.objects.count(), before)
+
+    def test_a_retired_branch_cannot_be_claimed(self):
+        FitmentTarget.objects.filter(pk=self.king.pk).update(is_active=False)
+        response = self.file_part(fitmentIds=[str(self.king.pk)])
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('is retired', str(response.data))
+
+    def test_a_branch_from_another_vertical_is_refused(self):
+        # The branch is real, which is exactly why the refusal has to be explicit: a vehicle part that
+        # claims a grocery curators' tree answers "what fits a Hiace" with a lie, and the tree it
+        # borrowed belongs to another team's judgement.
+        response = self.file_part(fitmentIds=[str(self.hiace.pk)])
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('filed under', str(response.data))
+        self.assertEqual(MasterProduct.objects.filter(name='Brake Shoe').count(), 0)
+
+    def test_maker_text_that_matches_a_filed_brand_is_linked_and_reshelled(self):
+        # A typist writes "tvs"; the catalogue holds "TVS". The row adopts the filed spelling and gains
+        # the link, so "show me TVS parts" finds it and one maker is not filed as three spellings.
+        row = self.row(self.file_part(brand=' tvs '))
+        self.assertEqual(row.brand_ref_id, self.tvs.pk)
+        self.assertEqual(row.brand, 'TVS')
+
+    def test_an_unfiled_maker_stays_text_and_invents_nothing_by_itself(self):
+        # A save that merely mentions a maker nobody filed is not a request about it — most of the
+        # catalogue predates the tables, and asking on every save would bury the desk under backfill.
+        brands = Brand.objects.count()
+        row = self.row(self.file_part(brand='Mwangalia'))
+        self.assertEqual(row.brand, 'Mwangalia')
+        self.assertIsNone(row.brand_ref_id)
+        self.assertEqual(Brand.objects.count(), brands)
+        self.assertFalse(row.edits.filter(action='requested').exists())
+
+    def test_requesting_a_maker_writes_an_ask_rather_than_a_brand_row(self):
+        brands = Brand.objects.count()
+        row = self.row(self.file_part(brand='Mwangalia', brandRequests='Mwangalia Gold'))
+        self.assertEqual(Brand.objects.count(), brands)
+        ask = row.edits.filter(action='requested').first()
+        self.assertEqual(ask.after['kind'], 'brand')
+        self.assertEqual(ask.after['value'], 'Mwangalia Gold')
+        # Folded, so a second typist asking for "gold mwangalia" joins this line instead of opening
+        # a second one for the same word.
+        self.assertEqual(ask.after['key'], catalog_brand_key('Mwangalia Gold'))
+
+        self.as_fitter.patch(f'/api/v1/catalog/master-products/{row.pk}/',
+                             {'brandRequests': 'mwangalia gold'}, format='json')
+        self.assertEqual(row.edits.filter(action='requested').count(), 1)
+
+    def test_requesting_a_fit_writes_an_ask_and_no_branch(self):
+        targets = FitmentTarget.objects.count()
+        row = self.row(self.file_part(fitmentRequests='Boxer 125; Supro'))
+        self.assertEqual(FitmentTarget.objects.count(), targets)
+        asks = {ask.after['value'] for ask in row.edits.filter(action='requested')}
+        self.assertEqual(asks, {'Boxer 125', 'Supro'})
+        self.assertEqual({ask.after['kind'] for ask in row.edits.filter(action='requested')},
+                         {'fitment'})
+
+    def test_claims_cost_one_write_and_one_payday(self):
+        left = writes_left_today(self.fitter)
+        row = self.row(self.file_part(fitmentIds=[str(self.king.pk), str(self.boxer.pk)]))
+        self.assertEqual(writes_left_today(self.fitter), left - 1)
+        # Three fits is one row of typing: a lead approving it owes the typist for the row, not for
+        # every branch the picker happened to offer.
+        published = self.as_vehicle_lead.post(f'/api/v1/catalog/master-products/{row.pk}/publish/')
+        self.assertEqual(published.status_code, 200, published.data)
+        self.assertEqual(CatalogCredit.objects.filter(master_product=row).count(), 1)
+
+    def test_a_warranty_count_files_beside_the_sentence_it_came_from(self):
+        row = self.row(self.file_part(defaultWarranty='2 years', warrantyMonths=24))
+        self.assertEqual(row.warranty_months, 24)
+        self.assertEqual(row.default_warranty, '2 years')
+        too_big = self.file_part(name='Clutch Plate', warrantyMonths=5000)
+        self.assertEqual(too_big.status_code, 400)
+
+
+class SheetVocabularyReadTests(CurationApiTests):
+    """The bulk read a spreadsheet is judged against — every word, not one page of them.
+
+    The pickers answer 24 makers and one branch because a phone should not carry a tree. A sheet does the
+    opposite job: it writes the filed words into the file as reference tabs and refuses a line naming a word
+    that is not among them. That refusal is only true against the whole list, so this read answers it entire
+    — and the tests hold the two halves of that sentence: nothing truncated, and nothing from a lane the
+    sheet was not written for.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.vehicles = CatalogSection.objects.get(key='vehicles')
+        self.parts = CatalogCategory.objects.get(section=self.vehicles, name='Vehicle Parts')
+        self.fitter = curator('fitter', 'vehicles')
+        self.as_fitter = self.client_for(self.fitter)
+        self.tvs = filed_makers('TVS')[0]
+        filed_fits(self.vehicles, 'TVS', 'King')
+        filed_fits(self.vehicles, 'TVS', 'Boxer', 'BM 150')
+        filed_fits(self.food, 'Toyota', 'Hiace')
+
+    def read(self, client=None, section='vehicles'):
+        return (client or self.as_fitter).get('/api/v1/catalog/vocabulary/', {'section': section})
+
+    def test_a_curator_gets_every_maker_and_every_branch_in_one_answer(self):
+        filed_makers(*[f'Maker {index}' for index in range(30)])
+        response = self.read()
+        self.assertEqual(response.status_code, 200, response.data)
+        # No page envelope: the desk cannot know it stopped early, and a sheet must.
+        self.assertNotIn('results', response.data)
+        self.assertNotIn('next', response.data)
+        self.assertEqual(len(response.data['makers']), 31)
+        # The whole tree, not its leaves: "TVS" is a fit a row may claim, and a sheet naming it is not
+        # inventing a maker.
+        self.assertEqual(
+            sorted(fit['full_path'] for fit in response.data['fits']),
+            ['TVS', 'TVS > Boxer', 'TVS > Boxer > BM 150', 'TVS > King'])
+
+    def test_a_sheet_is_answered_only_for_the_vertical_it_was_written_for(self):
+        # The typing team reading vehicles cannot have their food sheet judged against vehicles' branches:
+        # the lanes answer each other only to someone who holds both.
+        fits = {fit['full_path'] for fit in self.read().data['fits']}
+        self.assertNotIn('Toyota > Hiace', fits)
+        as_lead = self.client_for(self.lead)
+        self.assertIn('Toyota > Hiace',
+                      {fit['full_path'] for fit in self.read(as_lead, 'food').data['fits']})
+
+    def test_a_branch_filed_with_no_vertical_answers_every_lane(self):
+        # The importer lets a row claim a lane-less target, so a sheet judged without it would refuse a
+        # line the server files — the one disagreement this read exists to avoid.
+        FitmentTarget.objects.create(name='Universal', target_type='model', section=None)
+        as_lead = self.client_for(self.lead)
+        self.assertIn('Universal', [fit['name'] for fit in self.read().data['fits']])
+        self.assertIn('Universal', [fit['name'] for fit in self.read(as_lead, 'food').data['fits']])
+
+    def test_a_maker_answer_carries_the_rows_that_stood_on_it(self):
+        MasterProduct.objects.create(name='Brake Shoe', brand='TVS', brand_ref=self.tvs,
+                                     category=self.parts, review_status='approved', is_active=True)
+        maker = next(entry for entry in self.read().data['makers'] if entry['name'] == 'TVS')
+        self.assertEqual(maker['rows'], 1)
+
+    def test_a_merchant_and_a_foreign_vertical_are_both_answered_the_door(self):
+        self.assertEqual(self.read(self.client_for(self.merchant)).status_code, 403)
+        self.assertEqual(self.read(self.client_for(self.gadget_typist)).status_code, 403)
+
+    def test_a_sheet_without_a_vertical_is_asked_to_name_one(self):
+        response = self.as_fitter.get('/api/v1/catalog/vocabulary/')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('section', response.data)
 
 
 class ReviewTests(CurationApiTests):
@@ -1709,7 +1945,9 @@ class CatalogAskStateTests(CurationApiTests):
         request = asked(self.row, self.duka, '60L')
         refused = self.resolve(self.as_lead, [str(request.pk)], 'answered', note='Done.')
         self.assertEqual(refused.status_code, 400, refused.data)
-        self.assertIn('Nothing in the catalogue offers', str(refused.data))
+        self.assertIn('Nothing in the catalogue files these yet', str(refused.data))
+        # The sentence names the door for the kind asked, so a lead is told where the word belongs.
+        self.assertIn('File the size on the row first', str(refused.data))
         self.assertEqual(CatalogEdit.objects.get(pk=request.pk).status, 'open')
 
     def test_a_refusal_without_a_reason_is_refused(self):

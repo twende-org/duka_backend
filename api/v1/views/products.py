@@ -1,5 +1,6 @@
 from datetime import timedelta
 from decimal import Decimal
+import re
 
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
@@ -11,13 +12,14 @@ from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Count, F, Q
+from django.db.models import Count, F, Prefetch, Q
 from django.db.models.functions import Lower
 from django.utils import timezone
 
 from apps.products.models import (
     Product, Category, MerchantCategory, Inventory, InventoryMovement, StockTransfer,
-    CatalogCategory, CatalogEdit, CatalogSection, CatalogCredit, MasterProduct, InventorySerialItem,
+    Brand, CatalogCategory, CatalogEdit, CatalogSection, CatalogCredit, FitmentTarget, MasterProduct,
+    MasterProductVariant, InventorySerialItem,
 )
 from api.v1.serializers.products import (
     ProductSerializer, CategorySerializer, MerchantCategorySerializer,
@@ -29,13 +31,16 @@ from apps.products.services import (
     CATALOG_PAYOUT_BUNDLE_ROWS, adjust_inventory, ask_reply, bulk_import_products,
     bulk_tap_to_add_products, bundle_split,
     catalog_barcode_clash, catalog_clash_payload, catalog_name_clash, catalog_variant_payload,
-    came_from_ai, catalog_snapshot, grant_catalog_credit, identity_conflict_note, log_catalog_edit,
-    payout_board, payout_rate, record_ai_drafts, register_serial_items, resolve_catalog_asks,
-    shelf_twin_note, typed_work, void_catalog_credits,
+    came_from_ai, catalog_snapshot, grant_catalog_credit, identity_conflict_note, link_maker_for,
+    log_catalog_edit, payout_board, payout_rate, record_ai_drafts, register_serial_items,
+    request_vocabulary, resolve_catalog_asks, set_row_fitments, shelf_twin_note, typed_work,
+    void_catalog_credits,
 )
 from apps.products.selectors import (
-    brand_suggestions, carried_variants, catalog_asks, catalog_coverage, catalog_facets,
-    search_master_products, unfiled_rows, variant_suggestions, warranty_suggestions,
+    FITMENT_TREE_DEPTH, brand_suggestions, carried_variants, catalog_asks, catalog_coverage,
+    catalog_facets, fitment_claimed_master_ids, fitment_depth, fitment_path, fitment_payload,
+    masters_fitting_word, prefetch_catalog_refs, search_master_products, shop_fits_prefetch,
+    unfiled_rows, variant_suggestions, warranty_suggestions, with_catalog_refs,
 )
 # pyrefly: ignore [missing-import]
 from apps.core.permissions import IsCatalogCurator, IsCatalogLead, IsPlatformAdmin
@@ -59,7 +64,8 @@ from apps.products.catalog_ai import (
     offered_words, prompt_words, shape_drafts, unit_tracked,
 )
 from apps.products.catalog_fields import (
-    MAX_FIELDS_PER_WORD, catalog_code_key, fields_of, normalize_fields,
+    MAX_FIELDS_PER_WORD, catalog_brand_key, catalog_code_key, fields_of, fitment_key,
+    normalize_fields,
 )
 
 LOW_STOCK_TRUTHY = {'1', 'true', 'yes'}
@@ -77,6 +83,18 @@ class ProductViewSet(LegacyLookupMixin, ShopScopedQuerysetMixin, viewsets.ModelV
         # storefront read: the row stays for receipts, sales history and the IMEI
         # register, which is the whole point of not deleting it.
         queryset = self.scope_queryset(super().get_queryset()).filter(is_active=True)
+        # The products screen badges a shelf that came out of the catalogue and names the variant it is,
+        # which needs the master row and its variant list. Prefetched by name rather than by relation so
+        # a page costs one extra read however many rows it holds, and only the live variants travel —
+        # a bucket the catalogue stopped offering is not something to point a shop's shelf at.
+        queryset = queryset.select_related('master_product').prefetch_related(
+            Prefetch('master_product__variants',
+                     queryset=MasterProductVariant.objects.filter(is_active=True),
+                     to_attr='catalog_variants'),
+            # The catalogue's fits for the row each shelf came from, so the till can answer "what have I
+            # got for a Boxer" out of the list it already fetched. One query per page either way; the
+            # rows that came from no catalogue row contribute nothing to it.
+            shop_fits_prefetch())
         params = self.request.query_params
 
         shop_id = first_param(params, 'shop_id', 'shopId')
@@ -84,6 +102,7 @@ class ProductViewSet(LegacyLookupMixin, ShopScopedQuerysetMixin, viewsets.ModelV
         branch_id = first_param(params, 'branch_id', 'branchId')
         status_filter = params.get('status')
         search = params.get('search')
+        fits_ref = str(first_param(params, 'fits', 'fitment') or '').strip()
 
         if shop_id:
             queryset = filter_by_ref(queryset, 'shop_id', shop_id, Shop)
@@ -93,11 +112,25 @@ class ProductViewSet(LegacyLookupMixin, ShopScopedQuerysetMixin, viewsets.ModelV
             queryset = filter_by_ref(queryset, 'branch_id', branch_id, Branch)
         if status_filter:
             queryset = queryset.filter(status=status_filter)
-        if search:
+        if fits_ref:
+            # A filter on the shop's *own* rows, narrowed through the shared catalogue: the shelf line is
+            # what is returned, with its own price, so nothing about another shop is ever read. Claims
+            # only — no review gate — because a merchant's stock does not disappear because a lead has
+            # not audited the catalogue row it was tapped in from.
             queryset = queryset.filter(
+                master_product_id__in=fitment_claimed_master_ids(fitment_node(fits_ref, 'fits')))
+        if search:
+            match = (
                 Q(name__icontains=search) | Q(sku__icontains=search)
                 | Q(barcode__icontains=search) | Q(brand__icontains=search)
             )
+            # A word the fitment tree knows — a model, a make, a device — reaches the shelves filed
+            # against it. Resolved to an id set first, so the scan path is untouched: an ordinary barcode
+            # matches no target, returns ``None`` here, and the query below is exactly the one it was.
+            fitting = masters_fitting_word(search)
+            if fitting is not None:
+                match |= Q(master_product_id__in=fitting)
+            queryset = queryset.filter(match)
         if (params.get('low_stock') or params.get('lowStock') or '').lower() in LOW_STOCK_TRUTHY:
             queryset = queryset.filter(
                 inventory__quantity__lte=F('inventory__low_stock_threshold')
@@ -319,7 +352,7 @@ class ProductViewSet(LegacyLookupMixin, ShopScopedQuerysetMixin, viewsets.ModelV
 class MasterProductSearchView(APIView):
     """Shared-catalogue browse/search behind the tap-to-add picker.
 
-    ``GET /api/v1/master-products/?q=&niche=&niches=&category=&brand=&shopId=&page=``
+    ``GET /api/v1/master-products/?q=&niche=&niches=&category=&brand=&fits=&shopId=&page=``
     answers DRF page-number pagination of ``MasterProductSerializer`` rows,
     ranked the way the marketplace search ranks products so an exact barcode
     lookup lands first and an empty ``q`` is plain browse order (name).
@@ -332,6 +365,11 @@ class MasterProductSearchView(APIView):
     ``alreadyAdded`` so the picker can show what the merchant already carries.
     That annotation reveals one shop's shelf, so the id is access-checked like
     any other shop-scoped read.
+
+    ``fits`` narrows the answer to the rows the catalogue says fit one vehicle or
+    device, and it reaches the whole subtree beneath it: a shoe filed against
+    "Boxer" answers a merchant who taps the "Bajaj" make above it, because the
+    claim is about that bike and they are asking about the same bike.
     """
 
     permission_classes = [IsAuthenticated]
@@ -352,6 +390,7 @@ class MasterProductSearchView(APIView):
         niches = []
         for chunk in params.getlist('niches'):
             niches.extend(part.strip() for part in chunk.split(',') if part.strip())
+        fits_ref = str(first_param(params, 'fits', 'fitment') or '').strip()
 
         results = search_master_products(
             query=first_param(params, 'q', 'search') or '',
@@ -359,6 +398,9 @@ class MasterProductSearchView(APIView):
             niches=niches or None,
             category_name=(first_param(params, 'category', 'category_name', 'categoryName') or '').strip() or None,
             brand=(first_param(params, 'brand') or '').strip() or None,
+            # What the customer's vehicle is, not what the box says: the tree's own id, accepted in the
+            # app-visible spelling too, and refused out loud when it names nothing live.
+            fits=fitment_node(fits_ref, 'fits') if fits_ref else None,
             shop=shop,
         )
 
@@ -367,7 +409,7 @@ class MasterProductSearchView(APIView):
         paginator = StandardPagination()
         paginator.page_size = CATALOG_PAGE_SIZE
         page = paginator.paginate_queryset(results, request, view=self)
-        rows = list(page if page is not None else results)
+        rows = prefetch_catalog_refs(list(page if page is not None else results))
         serializer = MasterProductSerializer(rows, many=True, context={
             # Each chip marks itself added from what this shop already carries, so a rep who
             # stocked the 20L last week sees it tapped instead of tapping a second bucket.
@@ -455,7 +497,11 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         keys = readable_section_keys(user)
-        rows = MasterProduct.objects.select_related('section').order_by('-updated_at')
+        # Carried with every row the desk lists: which filed maker its brand text folds onto, and what
+        # it is said to fit. Both are read-only columns of the same payload, and a page of twenty-four
+        # rows asking for them one at a time is the slowest way to show a curator their own book.
+        rows = with_catalog_refs(
+            MasterProduct.objects.select_related('section')).order_by('-updated_at')
         if not user.is_superuser:
             if not keys:
                 return MasterProduct.objects.none()
@@ -540,6 +586,107 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
                 'That row collides with one already filed. Refresh the list and edit that row.'
             )})
 
+    def _claimed_fitments(self, row, raw):
+        """The fit rows this write claims, or ``None`` when it said nothing about fits.
+
+        Absent is not empty. A desk patching only the barcode must not erase what the row fits, while a
+        picker the curator cleared on purpose *is* a removal — so the key's presence decides, and an
+        empty list clears.
+
+        The ids are read back against the filed tree rather than trusted. A row claiming a fit nobody
+        filed answers "what fits a Hiace" with something that does not, which is the same lie a size
+        chip wearing a model's name told, only now recorded where a filter reads it. A target from
+        another vertical is refused for the reason the picker already hides it: the branch belongs to
+        other curators' judgement, and a claim across lanes is how a brake shoe ends up promising it
+        fits a bicycle.
+        """
+        if raw is None:
+            return None
+        refs = list(raw) if isinstance(raw, (list, tuple)) else re.split(r'[,\n;|·]+', str(raw))
+        wanted = []
+        for ref in refs:
+            text = str(ref or '').strip()
+            if not text:
+                continue
+            pk = resolve_legacy_pk(FitmentTarget, text)
+            if not pk:
+                raise DRFValidationError({'fitmentIds': (
+                    f'"{text}" is not a fit the catalogue holds. Pick from the list, or ask a lead to '
+                    'file that model first.'
+                )})
+            wanted.append(str(pk))
+
+        found = {str(node.pk): node for node in FitmentTarget.objects.select_related(
+            'section', 'parent__parent__parent').filter(pk__in=wanted)}
+        lost = [text for text in wanted if text not in found]
+        if lost:
+            raise DRFValidationError({'fitmentIds': (
+                'These fits are no longer in the catalogue: ' + ', '.join(lost)
+                + '. Refresh the picker and choose from what a lead has filed.'
+            )})
+
+        lane = row.section.key if row.section_id else (row.niche or '')
+        targets = []
+        for pk in wanted:
+            node = found[pk]
+            if not node.is_active:
+                raise DRFValidationError({'fitmentIds': (
+                    f'"{node.name}" is retired, so a row cannot claim it. Pick a live fit, or ask a '
+                    'lead to switch that branch back on.'
+                )})
+            if node.section_id and lane and node.section.key.lower() != lane.lower():
+                raise DRFValidationError({'fitmentIds': (
+                    f'"{node.name}" is filed under {node.section.name}, not {lane}. A product claims '
+                    'only the fits its own vertical judged.'
+                )})
+            targets.append(node)
+        return targets
+
+    def _sent(self, *names):
+        """A body key as it arrived, including when it arrived empty.
+
+        :func:`first_param` is for filters, and it treats ``[]`` and ``''`` as "not supplied". Here the
+        difference is the behaviour: a picker the curator cleared sends an empty list, and reading that
+        as "the form never mentioned fits" would leave every claim the row had in place.
+        """
+        for name in names:
+            if name in self.request.data:
+                return self.request.data[name]
+        return None
+
+    def _file_vocabulary(self, row, user):
+        """Link the maker, apply the fits, and ask a lead about the words this write named.
+
+        Two different things happen here, and the difference is the whole point. A word the catalogue
+        already holds is *linked*: the brand text folds onto a filed ``Brand``, and the ids the picker
+        sent become compatibility rows. A word it does not hold is *asked*: the row keeps its typed
+        spelling as plain text and the desk gets a question, because the person typing is not the person
+        who decides what the national catalogue claims. Neither branch creates a ``Brand`` or a
+        ``FitmentTarget`` — those two doors are lead work, and the ask is how a typist reaches them.
+
+        An ask comes only from the picker's explicit "request a new …" action (``brandRequests``,
+        ``fitmentRequests``), never from a save that happens to carry unlinked text. Most of the
+        catalogue predates the vocabulary tables, so asking on every save would put the whole backfill on
+        the desk and bury the one maker a curator actually wants filed.
+
+        It runs between the row's save and its audit entry so the one ``created``/``edited`` line carries
+        the fits before and after. A second entry per compatibility change would charge the daily write
+        cap for what is one curator edit, and split one change across two rows of the trail.
+        """
+        link_maker_for(row)
+        claims = self._claimed_fitments(row, self._sent('fitmentIds', 'fitment_ids'))
+        if claims is not None:
+            set_row_fitments(row, claims)
+        for kind, ref in (
+            ('brand', self._sent('brandRequests', 'brand_requests')),
+            ('fitment', self._sent('fitmentRequests', 'fitment_requests')),
+        ):
+            if ref is None:
+                continue
+            words = ref if isinstance(ref, (list, tuple)) else re.split(r'[,\n;|·]+', str(ref))
+            for word in words:
+                request_vocabulary(kind, word, row, user)
+
     def perform_create(self, serializer):
         self._raise_if_capped()
         user = self.request.user
@@ -549,28 +696,36 @@ class CatalogMasterProductViewSet(viewsets.ModelViewSet):
             serializer.validated_data.get('name'),
             declared=bool(first_param(self.request.data, 'viaAi', 'via_ai')),
         )
-        row = self._save_row(
-            serializer,
-            review_status='pending', is_active=False,
-            submitted_by=str(user.pk),
-            submitted_by_email=user.email or user.username or '',
-            submitted_at=timezone.now(),
-            # A row typed here by a signed-in person is the only kind that can ever
-            # be worth money. Uploads and pre-queue rows keep the default and pay
-            # nothing, whoever ran them.
-            credit_eligible=True,
-            # Typed by hand pays full; a row the camera read pays half, because the
-            # platform bought the model call. Fixed on the row now, so a later change of
-            # rate cannot rewrite what this row was promised.
-            filed_via_ai=via_ai,
-        )
-        log_catalog_edit(row, user, 'created', {}, catalog_snapshot(row))
+        # One transaction, so a claim that turns out to name a retired branch leaves nothing half
+        # filed: the typist is refused and the row they were editing stays as it was, rather than the
+        # name changing while its fits silently did not.
+        with transaction.atomic():
+            row = self._save_row(
+                serializer,
+                review_status='pending', is_active=False,
+                submitted_by=str(user.pk),
+                submitted_by_email=user.email or user.username or '',
+                submitted_at=timezone.now(),
+                # A row typed here by a signed-in person is the only kind that can ever
+                # be worth money. Uploads and pre-queue rows keep the default and pay
+                # nothing, whoever ran them.
+                credit_eligible=True,
+                # Typed by hand pays full; a row the camera read pays half, because the
+                # platform bought the model call. Fixed on the row now, so a later change of
+                # rate cannot rewrite what this row was promised.
+                filed_via_ai=via_ai,
+            )
+            self._file_vocabulary(row, user)
+            log_catalog_edit(row, user, 'created', {}, catalog_snapshot(row))
 
     def perform_update(self, serializer):
         self._raise_if_capped()
         before = catalog_snapshot(serializer.instance)
-        row = self._save_row(serializer)
-        log_catalog_edit(row, self.request.user, 'edited', before, catalog_snapshot(row))
+        user = self.request.user
+        with transaction.atomic():
+            row = self._save_row(serializer)
+            self._file_vocabulary(row, user)
+            log_catalog_edit(row, user, 'edited', before, catalog_snapshot(row))
 
     def perform_destroy(self, instance):
         """Switch the row off; never delete it.
@@ -999,6 +1154,275 @@ class CatalogCategoryDetailView(APIView):
             raise DRFValidationError({'fields': 'Send the details list, the Swahili label, or both.'})
         word.save(update_fields=update + ['updated_at'])
         return Response(_catalog_word_payload(word))
+
+
+def _brand_payload(brand) -> dict:
+    """One filed maker, with how many catalogue rows already stand on it.
+
+    ``rows`` is the number that decides a merge: a curator choosing which of two spellings to keep
+    keeps the one the book already leans on. It counts every linked row, published or not, because a
+    pending row is precisely the one about to be typed a second time. The list annotates it; a maker
+    filed a moment ago has no rows yet, which is the truth rather than a missing number.
+    """
+    return {
+        'id': str(brand.pk),
+        'name': brand.name,
+        'brand_type': brand.brand_type,
+        'rows': getattr(brand, 'rows', 0),
+    }
+
+
+class CatalogBrandListView(APIView):
+    """``GET|POST /api/v1/catalog/brands/?q=&page=`` — the makers the catalogue files under.
+
+    The brand box on the filing form is free text and ``/catalog/master-products/brands/`` suggests
+    spellings out of that text, which is how one company became 73 spellings holding a third of each
+    other's products. ``Brand`` is the list those suggestions should eventually read from, and this is
+    the door to it: the picker needs ids to tap, not strings to re-type.
+
+    Read is curator-gated like every other ``catalog/`` surface and answers active rows only — a
+    retired maker is a spelling a lead decided against, and offering it in a dropdown is how it comes
+    back. Filing one is lead work: a maker added here is a maker every typist will be pointed at, and
+    the same folding that merges "TECNO" with "Tecno" refuses "Tecno" beside "Tecno Mobile".
+    """
+
+    permission_classes = [IsAuthenticated, IsCatalogCurator]
+
+    def get(self, request):
+        typed = ' '.join((request.query_params.get('q') or '').split())
+        makers = (
+            Brand.objects.filter(is_active=True)
+            .annotate(rows=Count('master_products', distinct=True))
+            .order_by('name')
+        )
+        if typed:
+            # The fold travels with the spelling for the reason ``brand_suggestions`` narrows before
+            # it merges: a maker stored as "BOSCH " has to answer a curator who types "bosch", and a
+            # desk that misses it files the maker a second time.
+            makers = makers.filter(Q(name__icontains=typed) | Q(name_key__icontains=typed))
+        paginator = StandardPagination()
+        paginator.page_size = CATALOG_PAGE_SIZE
+        page = paginator.paginate_queryset(makers, request, view=self)
+        return paginator.get_paginated_response([_brand_payload(brand) for brand in page])
+
+    def post(self, request):
+        if not is_lead(request.user):
+            raise PermissionDenied('Filing a maker is lead work.')
+        name = ' '.join(str(request.data.get('name') or '').split())
+        if not name:
+            raise DRFValidationError({'name': 'A maker needs a name.'})
+        kind = str(first_param(request.data, 'brandType', 'brand_type') or '').strip().lower()
+        if kind not in dict(Brand.TYPE_CHOICES):
+            raise DRFValidationError({'brand_type': (
+                'Name what kind of maker this is: '
+                + ', '.join(text.lower() for _, text in Brand.TYPE_CHOICES) + '.'
+            )})
+        clash = Brand.objects.filter(name_key=catalog_brand_key(name)).first()
+        if clash is not None:
+            # Folded, not equal: "BOSCH" arriving through the careful door would otherwise split the
+            # maker all over again, and the constraint would answer with a 500 nobody can act on.
+            raise DRFValidationError({'name': (
+                f'"{clash.name}" is already filed as one maker'
+                + (' (retired — reactivate that row instead)' if not clash.is_active else '')
+                + f', holding {clash.master_products.count()} catalogue row(s).'
+            )})
+        brand = Brand.objects.create(name=name[:100], brand_type=kind)
+        return Response(_brand_payload(brand), status=status.HTTP_201_CREATED)
+
+
+def _fitment_kind(kind: str) -> str:
+    """Refuse a fitment kind the table has no meaning for, and hand back the one it stores.
+
+    Silently ignoring ``?target_type=wheel`` reads as "that branch is empty", which is the wrong answer
+    to send to the people whose job is to notice an empty one. On the way in, a kind outside the
+    choices would save as a row no filter can ever name — the tree is only useful while its types are.
+    """
+    wanted = (kind or '').strip().lower()
+    if wanted not in dict(FitmentTarget.TYPE_CHOICES):
+        raise DRFValidationError({'target_type': (
+            (f'No fitment kind called "{kind}".' if wanted else 'Say what kind of fit this is.')
+            + ' Send one of: '
+            + ', '.join(text.lower() for _, text in FitmentTarget.TYPE_CHOICES) + '.'
+        )})
+    return wanted
+
+
+def fitment_node(raw, field: str = 'parent'):
+    """The target a branch hangs under, by id — refusing a bad one instead of dropping the filter.
+
+    The same reasoning the desk applies to a shelf word's id: a typo that quietly returns every row
+    would show a curator the whole tree where they asked for one branch, and a typo that returns
+    nothing would show them an empty branch. Both read as data the lane does not have. A merchant's
+    ``fits`` filter gets the same refusal, because a picker that silently ignored a dead id would show
+    a rep every part in the vertical and let them restock the wrong bike.
+    """
+    pk = resolve_legacy_pk(FitmentTarget, raw)
+    # Joined to the depth the label walks: the filing door reads a parent's branch to check how deep
+    # it is already, and a fresh query per level there is a query per level nobody asked for.
+    node = FitmentTarget.objects.select_related('parent__parent__parent').filter(
+        pk=pk, is_active=True).first() if pk else None
+    if node is None:
+        raise DRFValidationError({field: 'No live fitment with that id.'})
+    return node
+
+
+def _fitment_parent(raw):
+    """The parent a curator is filing under — :func:`fitment_node` under the desk's own field name."""
+    return fitment_node(raw, 'parent')
+
+
+class CatalogFitmentTargetListView(APIView):
+    """``GET|POST /api/v1/catalog/fitment-targets/?section=&parent=&target_type=&q=&page=``
+
+    "What fits a Hiace?" is the question a shop actually asks, and until now the database could not:
+    the model names were filed inside ``size_options`` beside ``XL`` and ``38T``. This is the tree
+    those answers move to, served so a picker can walk it one tap at a time — ``parent`` gives the
+    children of whatever the curator opened, and ``full_path`` lets it draw "Toyota > Hiace > 2L"
+    without fetching the whole tree first.
+
+    A curator reads it (their vertical's branches, plus any filed with no vertical, which is what a
+    universal fit means); only a lead files into it, because a fit written here is a promise a merchant
+    repeats to a customer about their vehicle.
+    """
+
+    permission_classes = [IsAuthenticated, IsCatalogCurator]
+
+    def get(self, request):
+        params = request.query_params
+        # Three joins reaches the root of a tree the ceiling allows, so ``full_path`` costs no query
+        # per row however deep the branch goes.
+        targets = (
+            FitmentTarget.objects.filter(is_active=True)
+            .select_related('parent__parent__parent')
+        )
+        # A target filed with no vertical is nobody's and therefore everyone's, so the base read keeps
+        # the null case — that is where "Universal" lives. Naming a lane narrows past it: a shared row
+        # drawn as a sibling under every make in the tree is a row that belongs to none of them.
+        targets = targets.filter(
+            Q(section__isnull=True) | Q(section__key__in=readable_section_keys(request.user)))
+
+        section = (params.get('section') or '').strip()
+        if section:
+            if not can_read_section(request.user, section):
+                raise PermissionDenied('That vertical is not one you can read.')
+            targets = targets.filter(section__key__iexact=section)
+        kind = str(first_param(params, 'target_type', 'targetType') or '').strip()
+        if kind:
+            targets = targets.filter(target_type=_fitment_kind(kind))
+        parent = str(first_param(params, 'parent', 'parentId') or '').strip()
+        if parent:
+            node = _fitment_parent(parent)
+            targets = targets.filter(parent=node)
+        typed = ' '.join((params.get('q') or '').split())
+        if typed:
+            targets = targets.filter(Q(name__icontains=typed) | Q(name_key__icontains=typed))
+
+        paginator = StandardPagination()
+        paginator.page_size = CATALOG_PAGE_SIZE
+        page = paginator.paginate_queryset(targets, request, view=self)
+        return paginator.get_paginated_response([fitment_payload(target) for target in page])
+
+    def post(self, request):
+        if not is_lead(request.user):
+            raise PermissionDenied('Filing what a product fits is lead work.')
+        name = ' '.join(str(request.data.get('name') or '').split())
+        if not name:
+            raise DRFValidationError({'name': 'A fit needs a name — the model, the make, the device.'})
+        kind = _fitment_kind(str(first_param(request.data, 'targetType', 'target_type') or ''))
+
+        parent_ref = str(first_param(request.data, 'parent', 'parentId') or '').strip()
+        parent = _fitment_parent(parent_ref) if parent_ref else None
+        section_ref = str(first_param(request.data, 'section', 'sectionKey') or '').strip()
+        section = None
+        if section_ref:
+            section = CatalogSection.objects.filter(key__iexact=section_ref, is_active=True).first()
+            if section is None:
+                raise DRFValidationError({'section': f'No live vertical keyed "{section_ref}".'})
+        elif parent is not None:
+            section = parent.section
+        if section is None:
+            # A lane-less target answers the unfiltered read and no lane's list, so every picker that
+            # opens a vertical's tree walks straight past it. Filing one by accident makes a row nobody
+            # can find, which is why this door asks for a lane; a deliberate "fits anything" stays the
+            # admin's call, where somebody can see it has no vertical on purpose.
+            raise DRFValidationError({'section': (
+                'Name the vertical these fits belong to, or file the target under one that has it. '
+                'A fit with no vertical is invisible to every lane\'s picker.'
+            )})
+        if not can_write_section(request.user, section.key):
+            raise PermissionDenied('That vertical is not yours to change.')
+        if parent is not None and parent.section_id and parent.section_id != section.pk:
+            raise DRFValidationError({'parent': (
+                f'"{parent.name}" sits in "{parent.section.name}", so its children belong there too. '
+                'File it under the vertical the branch starts in.'
+            )})
+        if parent is not None and fitment_depth(parent) >= FITMENT_TREE_DEPTH:
+            raise DRFValidationError({'parent': (
+                f'"{fitment_path(parent)}" is already {FITMENT_TREE_DEPTH} levels deep. A fit filed '
+                'below it would never be found — the search walks that far and no further.'
+            )})
+
+        clash = FitmentTarget.objects.select_related('parent__parent__parent').filter(
+            parent=parent, target_type=kind, name_key=fitment_key(name),
+        ).first()
+        if clash is not None:
+            raise DRFValidationError({'name': (
+                f'"{clash.name}" is already filed as a {clash.target_type} under '
+                f'{fitment_path(clash)}'
+                + ('' if clash.is_active else ' (retired — reactivate that row instead)')
+                + f', which {clash.compatible_products.count()} product(s) claim to fit.'
+            )})
+        siblings = (parent.children if parent is not None else section.fitment_targets).count()
+        target = FitmentTarget.objects.create(
+            name=name[:120], target_type=kind, section=section, parent=parent,
+            sort_order=siblings,
+        )
+        return Response(fitment_payload(target), status=status.HTTP_201_CREATED)
+
+
+class CatalogVocabularyView(APIView):
+    """``GET /api/v1/catalog/vocabulary/?section=food`` -> ``{"makers": [...], "fits": [...]}``.
+
+    Both vocabularies in one unpaginated read, because a sheet is a different job from a picker. The two
+    doors above answer one page of makers and one branch of the tree, which is the right shape for a
+    phone; the desk has to write the filed words into the file as reference tabs and then refuse a line
+    whose maker or fit is not among them. That refusal is only worth printing against a list read to the
+    end — a typist sent to file a branch because the desk ran out of page is the same wasted round trip
+    the sheet exists to prevent.
+
+    The fits answer one vertical's branches plus those filed with no vertical, which is exactly the set
+    :mod:`apps.products.management.commands.import_catalog` lets a row claim. Makers are the whole table
+    for the same reason the importer indexes the whole table: a sheet is not filed one vertical's makers
+    at a time.
+    """
+
+    permission_classes = [IsAuthenticated, IsCatalogCurator]
+
+    def get(self, request):
+        key = str(first_param(request.query_params, 'section') or '').strip()
+        if not key:
+            raise DRFValidationError({'section': (
+                'Name the vertical the sheet is written for. A fit belongs to one, and the branches a row '
+                'may claim are that vertical\'s plus the universal ones.'
+            )})
+        if not can_read_section(request.user, key):
+            raise PermissionDenied('That vertical is not one you can read.')
+        makers = (
+            Brand.objects.filter(is_active=True)
+            .annotate(rows=Count('master_products', distinct=True))
+            .order_by('name')
+        )
+        fits = (
+            FitmentTarget.objects
+            .filter(Q(section__isnull=True) | Q(section__key__iexact=key), is_active=True)
+            .select_related('parent__parent__parent')
+            .order_by('name')
+        )
+        return Response({
+            'section': key,
+            'makers': [_brand_payload(maker) for maker in makers],
+            'fits': [fitment_payload(node) for node in fits],
+        })
 
 
 #: A compressed capture is a few hundred KB of base64; this stays under Django's own

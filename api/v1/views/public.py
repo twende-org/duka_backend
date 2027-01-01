@@ -31,6 +31,8 @@ from api.v1.serializers.public import (
     PublicShopSerializer,
     PublicWishlistOrderInputSerializer,
 )
+# pyrefly: ignore [missing-import]
+from api.v1.views.products import fitment_node
 
 
 # Cross-shop search returns compact cards; 24 fills the marketplace grid rows
@@ -87,6 +89,14 @@ class PublicShopViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=['get'])
     def products(self, request, identifier=None):
         queryset = product_selectors.get_public_products(shop=self.get_object())
+        # ``?fits=`` narrows this shop's storefront to what the catalogue says fits one vehicle or
+        # device — the same filter the merchant's own products list takes, so a rep and their customer
+        # see the same shortlist. Narrowing an ``id__in`` on the row's own catalogue link keeps the
+        # stock grouping intact: a shelf is still one row, priced from its own inventory.
+        fits_ref = str(first_param(request.query_params, 'fits', 'fitment') or '').strip()
+        if fits_ref:
+            queryset = queryset.filter(master_product_id__in=product_selectors.fitment_claimed_master_ids(
+                fitment_node(fits_ref, 'fits')))
         # ``?search=`` mirrors the legacy ShopProductGrid filter: the same
         # ranked ladder as the marketplace, scoped to this shop's rows.
         queryset = product_selectors.search_products(
@@ -163,11 +173,16 @@ class PublicShopViewSet(viewsets.ReadOnlyModelViewSet):
 class PublicProductSearchView(APIView):
     """Anonymous cross-shop product search for the storefront search surfaces.
 
-    ``GET /api/v1/public/products/search/?q=&category=&shop=&page=`` answers DRF
+    ``GET /api/v1/public/products/search/?q=&category=&shop=&fits=&page=`` answers DRF
     page-number pagination (24 per page, ``page_size`` override up to the global
     cap) of ``PublicProductSerializer`` cards, ranked so an exact SKU/barcode
     lookup lands first. An empty ``q`` is browse order (newest first), which
     lets the same endpoint back the unfiltered cross-shop feed.
+
+    ``fits`` is a fitment target's id, and it narrows the feed the way the merchant
+    picker does — the target and everything filed beneath it — before the ranking
+    runs, so a customer typing "what fits a Hiace" gets the shops' own prices and
+    their own stock figures for it.
     """
 
     authentication_classes = []
@@ -183,10 +198,16 @@ class PublicProductSearchView(APIView):
             if shop is None:
                 return Response({'detail': 'Shop not found.'}, status=status.HTTP_404_NOT_FOUND)
 
+        # Both doors accept the tree's id under either spelling, and a bad one is refused by
+        # ``fitment_node`` rather than ignored: a feed that quietly dropped the filter would show a
+        # customer every part in the marketplace where they asked for one bike's.
+        fits_ref = str(first_param(params, 'fits', 'fitment') or '').strip()
+
         results = product_selectors.search_public_products(
             query=first_param(params, 'q', 'search') or '',
             category=(first_param(params, 'category') or '').strip() or None,
             shop=shop,
+            fits=fitment_node(fits_ref, 'fits') if fits_ref else None,
         )
 
         paginator = StandardPagination()

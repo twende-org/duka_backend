@@ -10,9 +10,10 @@ from .models import (
     InventorySerialItem,
 )
 from .catalog_fields import (
-    COLOUR_WORDS, catalog_code_key, catalog_identity, fold_measures, measure_like, name_anchor,
-    offers_variant, option_shape, product_columns_from_specs, variant_advice, variant_choice,
-    variant_key_part, variant_label, variant_lists,
+    COLOUR_WORDS, ask_fold, catalog_brand_key, catalog_code_key, catalog_identity, fitment_key,
+    fold_measures, measure_like, name_anchor, offers_variant, option_shape,
+    product_columns_from_specs, variant_advice, variant_choice, variant_key_part, variant_label,
+    variant_lists,
 )
 
 
@@ -265,19 +266,38 @@ def catalog_clash_payload(row, reason: str, *, typed_name=None):
 #: What one catalogue change is recorded as, and what an undo is measured against. The option
 #: lists belong in there because a size list is the one edit a lead makes that a shop cannot
 #: rebuild from its own shelf: the trail has to show which sizes a row offered before the edit.
+#: ``warranty_months`` rides beside ``default_warranty`` for the same reason the two columns sit
+#: together on the row: a promise shortened from 12 months to 6 is a change a payout dispute reads.
 CATALOG_SNAPSHOT_FIELDS = (
     'name', 'brand', 'category_name', 'niche', 'section', 'barcode', 'image_url',
-    'default_warranty', 'requires_imei', 'attributes', 'size_options', 'colour_options',
+    'default_warranty', 'warranty_months', 'requires_imei', 'attributes', 'size_options',
+    'colour_options',
     'is_active', 'review_status',
 )
 
 
 def catalog_snapshot(row) -> dict:
-    """The row's curatable state, for the audit trail and for an undo."""
+    """The row's curatable state, for the audit trail and for an undo.
+
+    The fits ride along as their whole branch labels rather than as ids, because this dict is what a
+    lead reads over a shoulder at a payout dispute: "Toyota > Hiace" says what was claimed, and an id
+    says nothing anybody could judge. The claim itself stays in its own table, which is where a
+    rename of the make or the model reaches it — so a label here is a record of what was said on the
+    day, not a live pointer, and it is deliberately not replayed by ``restore/`` the way the scalar
+    columns are.
+    """
     snap = {}
     for field in CATALOG_SNAPSHOT_FIELDS:
         value = getattr(row, field, None)
         snap[field] = str(value.pk) if field == 'section' and value is not None else value
+    from .selectors import fitment_path
+
+    snap['fitments'] = [
+        fitment_path(fit.fitment_target)
+        for fit in row.fitments.select_related(
+            'fitment_target__parent__parent__parent').order_by(
+                'fitment_target__sort_order', 'fitment_target__name')
+    ]
     return snap
 
 
@@ -309,6 +329,88 @@ def log_catalog_edit(row, user, action, before, after, status=None):
         after=after or {},
         status=status,
     )
+
+
+def link_maker_for(row):
+    """Link a row's brand text to the maker it folds onto, and return what it linked to.
+
+    This is the one place a ``brand_ref`` grows from typing, and it is a *match* rather than a guess:
+    ``name_key`` is unique, so text that folds onto a filed maker names that maker and nothing else.
+    Text that folds onto nothing stays unlinked — a row whose brand is "Maua" is not evidence that a
+    company called Maua exists, and inventing the row would put an unjudged maker in front of every
+    shop in the vertical.
+
+    Nor does an unlinked text raise an ask on its own. Most of the catalogue was typed before the
+    table existed, so a save that shouted about every unfiled maker would fill the desk with the whole
+    backfill instead of the one word a curator actually wants filed. The ask comes from the picker's
+    "request a new maker" action, which reaches :func:`request_vocabulary` through the view.
+
+    The filed spelling wins on the row when it is linked. That is the normalisation the table exists
+    for — "bosch  " and "BOSCH" reaching one filter — and it costs nothing in identity, because
+    :func:`catalog_identity` folds both to the same key anyway. The old text is what the audit entry
+    shows as ``before``, so a curator can see a spelling being adopted rather than a row being
+    rewritten.
+
+    :returns: the :class:`Brand` this row now points at, or ``None`` when its text names no filed one
+    """
+    from .models import Brand
+
+    text = ' '.join(str(row.brand or '').split())
+    if not text:
+        return None
+    maker = Brand.objects.filter(name_key=catalog_brand_key(text), is_active=True).first()
+    if maker is None:
+        # Unlinked, and the row keeps the spelling it was typed with until a lead files the maker.
+        return None
+    if row.brand != maker.name or row.brand_ref_id != maker.pk:
+        row.brand = maker.name[:100]
+        row.brand_ref = maker
+        # ``identity_key`` rides along because the derived column is written by ``save()`` and a
+        # partial write that leaves it behind would point a duplicate guard at the old spelling.
+        row.save(update_fields=['brand', 'brand_ref', 'identity_key', 'updated_at'])
+    return maker
+
+
+def set_row_fitments(row, targets, notes=None):
+    """Make the fits this row claims exactly ``targets``, and say what moved.
+
+    Reconciled rather than appended, because every door that files a fit sends the whole list it is
+    showing: a tap that *adds* a Hiace and a form that still lists the Hiace are one save, and an
+    append would leave a row claiming the same van twice. The claim rows that stay put keep their
+    ``fit_note`` and their curator's ``is_verified`` mark — a fit confirmed last month is not made
+    unconfirmed again by someone editing the product's name.
+
+    No audit line is written here. The row's own ``created``/``edited`` entry carries ``fitments`` in
+    both halves (see :func:`catalog_snapshot`), which is what keeps a fit change attributable without
+    turning one save into two writes against a curator's daily ceiling.
+
+    :param targets: live :class:`FitmentTarget` rows the row is said to fit, in the order picked
+    :param notes: optional ``{target_pk: fit_note}`` to stamp on the pairs written by this call
+    :returns: ``{'added': [label], 'removed': [label]}`` of branch labels, for the desk's reply
+    """
+    from .models import MasterProductCompatibility
+    from .selectors import fitment_path
+
+    wanted = list({target.pk: target for target in targets}.values())
+    held = {fit.fitment_target_id: fit for fit in row.fitments.all()}
+    wanted_ids = {target.pk for target in wanted}
+
+    removed = [fitment_path(fit.fitment_target)
+               for fit_id, fit in held.items() if fit_id not in wanted_ids]
+    for fit_id, fit in held.items():
+        if fit_id not in wanted_ids:
+            fit.delete()
+
+    added = []
+    for target in wanted:
+        existing = held.get(target.pk)
+        if existing is None:
+            MasterProductCompatibility.objects.create(
+                master_product=row, fitment_target=target,
+                fit_note=str((notes or {}).get(str(target.pk), '') or '').strip()[:500],
+            )
+            added.append(fitment_path(target))
+    return {'added': added, 'removed': removed}
 
 
 # What the platform pays its typists: 10,000 TZS for every 100 products a lead accepts,
@@ -1030,6 +1132,90 @@ def _report_shop_variant(shop, row, user, request):
     })
 
 
+#: What a desk line is asking for lives with the fold it is grouped on: see
+#: ``catalog_fields.ASK_FOLDS`` — one rule for the writer, the dedupe and the desk's grouping.
+
+
+def request_vocabulary(kind, value, row, user):
+    """Ask a lead to file a maker or a fit this row names, without filing it.
+
+    A typist who comes to "Boxer BM150" has to write it *somewhere*, and until now the somewhere was
+    the size box — which is how a model name became a bucket size in every shop that tapped the row
+    in. This is the other place for it: the words land on the desk as a question, and the row keeps
+    its typing as text until a lead files the word and links it.
+
+    Nothing here creates a ``Brand`` or a ``FitmentTarget``. Those two tables are a lead's to write,
+    because a filed maker is a promise a merchant repeats to a customer, and the whole point of asking
+    is that the person typing is not the person deciding.
+
+    One line per row and folded value, in any state: a curator who edits the same row a dozen times
+    asks once, and an ask a lead already answered needs no fresh copy — the answer is what the row is
+    filed against next time.
+
+    :returns: the ask written by this call, or ``None`` when the row already carries one
+    """
+    from .models import CatalogEdit
+
+    value = ' '.join(str(value or '').split())
+    if not value:
+        return None
+    key = ask_fold(kind, value)
+    if CatalogEdit.objects.filter(
+            master_product=row, action='requested',
+            after__kind=kind, after__key=key).exists():
+        return None
+    return log_catalog_edit(row, user, action='requested', before={}, after={
+        'kind': kind, 'value': value, 'key': key,
+    })
+
+
+#: What has to exist somewhere in the catalogue before each kind of desk line can be marked answered,
+#: written as the sentence a lead reads. Naming the door matters: a lead told only "nothing offers this
+#: yet" goes back to the product form to file a maker that is not filed there, and the ask stays open.
+ASK_FILING_DOORS = {
+    'size': 'File the size on the row first, then close the ask.',
+    'colour': 'File the colour on the row first, then close the ask.',
+    'brand': 'File the maker under catalogue brands first, then close the ask.',
+    'fitment': 'File what it fits under catalogue fitments first, then close the ask.',
+}
+
+
+def ask_is_filed(ask) -> bool:
+    """Whether the thing this desk line asked for is now in the catalogue.
+
+    The check is per kind rather than one rule, because "is it filed" means different tables: a size
+    lives on the row that offered it, a maker in ``Brand``, a fit in ``FitmentTarget``. Marking a
+    question answered while the answer does not exist is the failure this door was built to refuse —
+    every shop that asked is then told something untrue and finds out at the till.
+
+    An ask that never named a value has nothing to check and stays closable, or it could never leave
+    the queue at all.
+    """
+    from django.db.models import Q
+
+    from .models import Brand, FitmentTarget
+
+    payload = ask.after if isinstance(ask.after, dict) else {}
+    kind = str(payload.get('kind') or 'size')
+    value = str(payload.get('value') or '').strip()
+    if not value:
+        return True
+    if kind in ('size', 'colour'):
+        return offers_variant(ask.master_product, value)
+    if kind == 'brand':
+        return Brand.objects.filter(
+            name_key=catalog_brand_key(value), is_active=True).exists()
+    if kind == 'fitment':
+        # The row's own vertical, plus a fit filed with no vertical at all: a lane-less target is
+        # nobody's, which is what makes it the answer to every lane's question about a universal part.
+        filed = FitmentTarget.objects.filter(name_key=fitment_key(value), is_active=True)
+        section_id = ask.master_product.section_id
+        if section_id:
+            filed = filed.filter(Q(section_id=section_id) | Q(section__isnull=True))
+        return filed.exists()
+    return True
+
+
 #: The two ways a shop's question leaves the desk's queue. There is no third: "we'll see" is what
 #: the open state already means, and a state that means nothing is how asks rot.
 ASK_DECISIONS = ('answered', 'refused')
@@ -1090,20 +1276,25 @@ def resolve_catalog_asks(ask_ids, decision, user, note=''):
         pk__in=wanted, action='requested'))
     skipped = [pk for pk in wanted if pk not in {str(ask.pk) for ask in asks}]
     if decision == 'answered':
-        # Marking a question answered while the catalogue still has no such size tells every shop that
-        # asked a thing that is not true, and they find out at the till. So the row has to offer the
-        # variant before its asks close — the filing is the answer, this door only records it. An ask
-        # that never named a value has nothing to check and stays closable, or it could never leave
-        # the queue at all.
-        missing = sorted({
-            f'"{(ask.after or {}).get("value")}" on {ask.master_product}' for ask in asks
-            if ask.status == 'open' and (ask.after or {}).get('value')
-            and not offers_variant(ask.master_product, (ask.after or {}).get('value'))
-        })
-        if missing:
-            raise ValidationError({
-                'detail': 'Nothing in the catalogue offers these yet: ' + '; '.join(missing)
-                + '. File the size or colour on the row first, then close the ask.'})
+        # Marking a question answered while the catalogue still has no such word tells every shop that
+        # asked a thing that is not true, and they find out at the till. So the filing is the answer and
+        # this door only records it. An ask that never named a value has nothing to check and stays
+        # closable, or it could never leave the queue at all.
+        #
+        # Each kind is checked the way it is actually filed and refused with the sentence naming that
+        # door: a maker lives on the brands page, not on the row, so telling a lead to "file the size on
+        # the row first" about a brand they cannot find only sends them hunting for the wrong page.
+        unfilled = [ask for ask in asks
+                    if ask.status == 'open' and (ask.after or {}).get('value')
+                    and not ask_is_filed(ask)]
+        if unfilled:
+            raise ValidationError({'detail': 'Nothing in the catalogue files these yet: ' + ' '.join(
+                sorted({
+                    f'"{(ask.after or {}).get("value")}" on {ask.master_product} — '
+                    + ASK_FILING_DOORS.get(
+                        (ask.after or {}).get('kind') or 'size', ASK_FILING_DOORS['size'])
+                    for ask in unfilled
+                }))})
     who = getattr(user, 'email', '') or getattr(user, 'username', '') or ''
     stamp = timezone.now()
     closed = []

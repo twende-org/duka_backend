@@ -15,6 +15,10 @@ from apps.products.catalog_fields import (
     variant_answers, variant_lists,
 )
 from apps.core.legacy import LegacyPrimaryKeyRelatedField, app_id
+# pyrefly: ignore [missing-import]
+from apps.products.selectors import (
+    maker_summary, product_fit_lines, product_fit_payload, variant_line_id,
+)
 from django.contrib.auth import get_user_model
 from django.utils.text import slugify
 
@@ -149,10 +153,28 @@ class ProductSerializer(serializers.ModelSerializer):
     # generic product PATCH — which any shop role can send — cannot repoint or
     # unpoint a shop row behind the catalogue's back.
     masterProduct = LegacyPrimaryKeyRelatedField(source='master_product', read_only=True)
+    # The same link under the name the app's own catalogue calls use, and the one variant of that row
+    # this shelf is stocked at. Both read-only and both derived: the tap writes the link, ``Product.save``
+    # writes the size and colour the variant is matched on, and nothing a merchant can send here may
+    # repoint either — a product form that could choose a catalogue variant could un-file one.
+    masterProductId = LegacyPrimaryKeyRelatedField(source='master_product', read_only=True)
+    masterVariantId = serializers.SerializerMethodField()
+    # What the catalogue says the shelf on this row fits, in the picker's own shape. Read-only and
+    # derived for the same reason ``masterProductId`` is: a merchant files fits on the shared row, never
+    # on their own stock line. It is carried on the product read so the till can answer "what have I got
+    # for a Boxer" from the list it already fetched — the fits arrive prefetched per page, so a shelf
+    # that came from no catalogue row costs nothing.
+    fitments = serializers.SerializerMethodField()
     requiresImei = serializers.BooleanField(source='requires_imei', required=False)
     legacyId = serializers.CharField(source='legacy_id', read_only=True)
     createdAt = serializers.DateTimeField(source='created_at', read_only=True)
     updatedAt = serializers.DateTimeField(source='updated_at', read_only=True)
+
+    def get_masterVariantId(self, product):
+        return variant_line_id(product)
+
+    def get_fitments(self, product):
+        return product_fit_lines(product)
 
     class Meta:
         model = Product
@@ -336,6 +358,10 @@ class MasterProductSerializer(serializers.ModelSerializer):
     imageUrl = serializers.CharField(source='image_url', read_only=True)
     requiresImei = serializers.BooleanField(source='requires_imei', read_only=True)
     defaultWarranty = serializers.CharField(source='default_warranty', read_only=True)
+    # The same promise counted in months, so a picker can offer "at least a year" without reading
+    # every warranty sentence. Null is common and honest: a sack of cement has no warranty, and the
+    # text column still carries whatever wording the row was filed with.
+    warrantyMonths = serializers.IntegerField(source='warranty_months', read_only=True)
     isVerified = serializers.BooleanField(source='is_verified', read_only=True)
     isActive = serializers.BooleanField(source='is_active', read_only=True)
     alreadyAdded = serializers.BooleanField(source='already_added', read_only=True)
@@ -352,15 +378,21 @@ class MasterProductSerializer(serializers.ModelSerializer):
     # rather than inviting a second one beside it. Empty without a ``shopId`` on the request.
     addedSizes = serializers.SerializerMethodField()
     addedColours = serializers.SerializerMethodField()
+    # Which maker row the free-text ``brand`` folds onto, and what the row is said to fit. Read-only
+    # both: a picker may show a merchant that "Sunco" is one filed maker holding 40 rows, and that a
+    # brake shoe answers for a bike, but neither is a thing a tap-in can decide. The view loads them
+    # for the whole page at once (``prefetch_catalog_refs``), so a page costs no extra query.
+    brandRef = serializers.SerializerMethodField()
+    fitments = serializers.SerializerMethodField()
 
     class Meta:
         model = MasterProduct
         fields = '__all__'
         # Nothing on this table is client-writable in Phase 1.
         read_only_fields = (
-            'id', 'created_at', 'updated_at', 'name', 'brand', 'category_name',
-            'niche', 'section', 'barcode', 'image_url', 'default_warranty', 'requires_imei',
-            'attributes', 'is_verified', 'is_active',
+            'id', 'created_at', 'updated_at', 'name', 'brand', 'brand_ref', 'category_name',
+            'niche', 'section', 'barcode', 'image_url', 'default_warranty', 'warranty_months',
+            'requires_imei', 'attributes', 'is_verified', 'is_active',
         )
 
     def get_size_options(self, row):
@@ -378,10 +410,35 @@ class MasterProductSerializer(serializers.ModelSerializer):
     def get_addedColours(self, row):
         return self.context.get('carried', {}).get(str(row.pk), {}).get('colours', [])
 
+    def get_brandRef(self, row):
+        """The filed maker behind this row's brand text, or null while the text names nothing filed.
+
+        Null is the honest answer and it is common: ``brand`` stays free text, so a maker typed after
+        the last ``backfill_brands`` run has rows but no link yet. A client that needs the wording
+        reads ``brand``, which is what the row was filed with.
+        """
+        brand = row.brand_ref
+        return maker_summary(brand) if brand else None
+
+    def get_fitments(self, row):
+        """Every thing this product is said to fit, each labelled with its whole branch.
+
+        ``is_verified`` rides along rather than gating the list: an unconfirmed fit is still the
+        answer a shop is being given, and a picker that hid it would read as "no brake shoe for that
+        bike" — the failure the fitment table was built to end.
+        """
+        return [product_fit_payload(fit) for fit in row.fitments.all()]
+
 
 #: How many details one catalogue row may carry. A word asks for a handful; the rest is
 #: the leftovers a photo had on it. Past this, the merchant's own form inherits a wall.
 MAX_ATTR_KEYS = 24
+
+#: The longest warranty a row may state in months. A century is not a promise anyone sells in this
+#: catalogue — it is the shape a mistake takes: a typist who means "expires 2026" and types the year
+#: into a months box. Refusing the number is cheaper than a filter on cover length that counts one
+#: handset as older than the shop holding it.
+WARRANTY_MONTHS_MAX = 1200
 
 
 class _WordPickField(serializers.UUIDField):
@@ -426,6 +483,16 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
     sectionKey = serializers.SerializerMethodField()
     imageUrl = serializers.CharField(source='image_url', required=False, allow_blank=True, allow_null=True)
     defaultWarranty = serializers.CharField(source='default_warranty', required=False, allow_blank=True)
+    # The promise counted as a number, beside the sentence rather than replacing it. Writable from the
+    # desk because the typist reads it off the carton; blank means "not stated", which is why the column
+    # is nullable instead of defaulting to 0 — a zero on a row would be a claim about its cover.
+    warrantyMonths = serializers.IntegerField(
+        source='warranty_months', required=False, allow_null=True, min_value=0,
+        max_value=WARRANTY_MONTHS_MAX,
+        error_messages={'invalid': 'Warranty months has to be a whole number of months, or blank.',
+                        'max_value': 'That is more than a century of cover. A year typed as 2026 '
+                                     'belongs in the warranty text, not in months.'},
+    )
     requiresImei = serializers.BooleanField(source='requires_imei', required=False)
     # The sizes and colours this product comes in, so one row stands for the family instead
     # of one row per size. Anything readable arrives as a list: a client sends ``["20L",
@@ -445,17 +512,33 @@ class MasterProductCuratorSerializer(serializers.ModelSerializer):
     publishedAt = serializers.DateTimeField(source='published_at', read_only=True)
     createdAt = serializers.DateTimeField(source='created_at', read_only=True)
     updatedAt = serializers.DateTimeField(source='updated_at', read_only=True)
+    # The desk's two vocabulary answers, read the same way the merchant picker reads them: which filed
+    # maker this row's brand text folds onto, and every thing it is said to fit. Both are read-only
+    # *here* because neither is a column the form saves. The view links the maker after the row is
+    # written — a fold onto a filed ``Brand``, or a desk ask when nothing matches — and applies the
+    # picked fits to their own table, so a client cannot point a row at a vocabulary row by id guess.
+    brandRef = serializers.SerializerMethodField()
+    fitments = serializers.SerializerMethodField()
 
     class Meta:
         model = MasterProduct
         fields = (
             'id', 'name', 'brand', 'category', 'categoryId', 'categoryName', 'categorySw', 'section',
-            'sectionKey', 'niche', 'barcode', 'imageUrl', 'defaultWarranty', 'requiresImei',
+            'sectionKey', 'niche', 'barcode', 'imageUrl', 'defaultWarranty', 'warrantyMonths',
+            'requiresImei',
             'attributes', 'sizeOptions', 'colourOptions', 'isVerified', 'isActive', 'reviewStatus',
             'submittedByEmail', 'submittedBy',
             'submittedAt', 'publishedByEmail', 'publishedAt', 'createdAt', 'updatedAt',
+            'brandRef', 'fitments',
         )
         read_only_fields = ('id', 'section', 'niche', 'is_verified', 'is_active', 'review_status')
+
+    def get_brandRef(self, row):
+        brand = row.brand_ref
+        return maker_summary(brand) if brand else None
+
+    def get_fitments(self, row):
+        return [product_fit_payload(fit) for fit in row.fitments.all()]
 
     def get_categoryId(self, obj):
         listed = self._listed(obj)

@@ -10,6 +10,7 @@ from api.v1.views.products import (
     MasterProductSearchView, MasterProductFacetsView,
     CatalogMasterProductViewSet, CatalogSectionListView,
     CatalogCategoryListView, CatalogCategoryDetailView, CatalogEditListView,
+    CatalogBrandListView, CatalogFitmentTargetListView, CatalogVocabularyView,
     CatalogAskListView, CatalogAskResolveView, CatalogMyAskView,
     CatalogCreditListView, CatalogMyCreditView, CatalogCreditPayView,
     CatalogAiDraftView,
@@ -239,6 +240,18 @@ urlpatterns = [
     path('catalog/categories/', CatalogCategoryListView.as_view(), name='catalog-categories'),
     path('catalog/categories/<str:pk>/', CatalogCategoryDetailView.as_view(),
          name='catalog-category-detail'),
+    # The desk's other two vocabularies, both read by the pickers that will tap them: which makers the
+    # catalogue files under, and which things a product is said to fit. Reading is curator work and
+    # filing either is a lead's, because a maker or a fit entered here is the answer every shop's
+    # picker will then repeat to a customer.
+    path('catalog/brands/', CatalogBrandListView.as_view(), name='catalog-brands'),
+    path('catalog/fitment-targets/', CatalogFitmentTargetListView.as_view(),
+         name='catalog-fitment-targets'),
+    # The spreadsheet needs both vocabularies entire, once, so the sheet's reference tabs and its
+    # refused lines can name a word the server will not recognise. Reading a picker one page at a time
+    # is right on a phone and wrong here: a maker refused because the desk stopped at 40 is a typist
+    # filing a branch that already exists.
+    path('catalog/vocabulary/', CatalogVocabularyView.as_view(), name='catalog-vocabulary'),
     # A photo arrives here as drafts to review, never as rows: filing stays the curator's
     # own act, so the cap, the audit trail and the author-cannot-approve rule still apply.
     path('catalog/ai-draft/', CatalogAiDraftView.as_view(), name='catalog-ai-draft'),

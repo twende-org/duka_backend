@@ -19,6 +19,12 @@ on the way in: 200 rows of typing is not 200 decisions about what the national c
 and a maker invented by a spreadsheet shows up in every shop's picker in that vertical. The refusal
 names the word and the door that files it, so the next run of the sheet is fixed rather than guessed.
 
+Two things a sheet may state but never settle. A ``sizes`` cell holding a model this vertical files as a
+fit ("Boxer" among the sizes of a brake shoe) is refused with the fits column named — the word is real,
+the column is not, and a chip that reads as a size would sit on a merchant's picker promising variants
+nobody stocks. And every row comes in ``is_verified`` off, beside pending and inactive: a price list says
+what a typist was sent, not that a person held the box.
+
     # which shelf words a sheet is allowed to use
     python manage.py import_catalog --words food
 
@@ -275,14 +281,15 @@ class Command(BaseCommand):
         Two hundred rows each asking "is Sunco filed?" is two hundred queries for one answer, and a
         typist re-running a refused sheet needs the same list again. A maker is keyed on the fold its own
         table is unique by; a fit on both its whole branch and its bare word, because a price list
-        carries whichever of the two the person typing had in front of them.
+        carries whichever of the two the person typing had in front of them. The models and handsets come
+        out of the same walk as a third table, because the size column has to be read against them.
         """
         makers, maker_pool = {}, []
         for maker in Brand.objects.filter(is_active=True).order_by('name'):
             makers.setdefault(maker.name_key, maker)
             maker_pool.append((maker.name_key, maker.name))
 
-        fits, fit_pool = {}, []
+        fits, fit_pool, models = {}, [], {}
         for node in FitmentTarget.objects.filter(is_active=True).select_related(
                 'section', 'parent__parent__parent'):
             # Every suffix of the branch is a way to name this node: "Boxer > BM 150" and "BM 150" and
@@ -293,10 +300,42 @@ class Command(BaseCommand):
             for start in range(len(chain)):
                 fits.setdefault(fitment_key(fold_path(' > '.join(chain[start:]))), []).append(node)
             fit_pool.append((fitment_key(fold_path(fitment_path(node))), fitment_path(node)))
-        return makers, maker_pool, fits, fit_pool
+            if node.target_type in ('model', 'device'):
+                # Only these two kinds are held for the size column to be checked against. A make is a
+                # maker and an engine is a measure a part is sold by — ``2L`` and ``D4D`` are branches of
+                # a tree and honest values in a sizes cell — while ``Hiace`` in a sizes cell is a fit
+                # typed one column to the left.
+                lane = node.section.key if node.section_id else ''
+                tokens = frozenset(fitment_key(node.name).split())
+                if tokens:
+                    models.setdefault(lane, {})[node.name] = tokens
+        return makers, maker_pool, fits, fit_pool, models
+
+    def _sizes_hold_a_fit(self, cells, models, section_key):
+        """Why to refuse the line when its size column names a thing the row is said to fit.
+
+        A model filed in this vertical is not a size: nothing is stocked in "Hiace" the way a bucket is
+        stocked in 30L, and the chip would sit on a merchant's picker promising variants that do not
+        exist. The sheet is not wrong about the part — the word is filed — it is wrong about which column
+        carries it, and the fits column is the one a customer's "for a Boxer" is answered from.
+
+        Matched on the whole size entry rather than on a substring, because ``GL-4`` is a gearbox
+        standard and ``A-34`` is a belt section, and both would be refused by a rule that only looked for
+        the letters ``GL`` or ``A3`` inside them.
+        """
+        held = list(models.get(section_key, {}).items()) + list(models.get('', {}).items())
+        if not held:
+            return ''
+        for option in clean_variant_options(cells.get('sizes')):
+            words = set(fitment_key(option['value']).split())
+            for name, tokens in held:
+                if tokens <= words:
+                    return (f'model word in sizes, move to fits — "{option["value"]}" says "{name}", '
+                            'which this vertical files as a fit and not as a size')
+        return ''
 
     def _read_vocabulary(self, cells, vocab, section_key):
-        """The maker, the fits and the warranty count this row states — or why to refuse the line.
+        """The maker, the fits, the sizes and the warranty count this row states — or why to refuse it.
 
         Read before the duplicate guards rather than after: a sheet whose maker does not exist is wrong
         about the *product*, and a typist who is told "already filed" first fixes a clash, re-runs, and
@@ -305,7 +344,7 @@ class Command(BaseCommand):
         Nothing here is created. An unfiled maker or model is a refusal with the door that files it
         named, because 200 rows of typing is not 200 decisions about the vocabulary every shop inherits.
         """
-        makers, maker_pool, fits, fit_pool = vocab
+        makers, maker_pool, fits, fit_pool, models = vocab
 
         months, trouble = warranty_months(cells['warranty_months'])
         if trouble:
@@ -341,7 +380,9 @@ class Command(BaseCommand):
                 seen.add(str(node.pk))
                 claimed.append(node)
         cells['_fits'] = claimed
-        return None
+        # Checked after the fits column rather than before it: a row whose fit does not exist is already
+        # being sent to Catalogue → Fitments, and the two refusals would say the same thing twice.
+        return self._sizes_hold_a_fit(cells, models, section_key)
 
     def _validate(self, rows, owner, forced, vocab):
         plan, problems = [], []
@@ -469,6 +510,10 @@ class Command(BaseCommand):
                         size_options=clean_variant_options(cells['sizes']),
                         colour_options=clean_variant_options(cells['colours']),
                         is_active=False, review_status='pending',
+                        # Nobody has held this box. A sheet arrives from a price list, and the flag means
+                        # a person checked the row against the product — the same claim the fits queue is
+                        # for, one level up. A lead's publish is what sets it, never the import.
+                        is_verified=False,
                         submitted_by=str(owner.pk), submitted_by_email=owner.email or owner.username,
                         submitted_at=timezone.now(),
                     )

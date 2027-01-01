@@ -175,6 +175,9 @@ class ApplyTests(SheetCommandTests):
         rows = self.rows()
         self.assertEqual([row.review_status for row in rows], ['pending', 'pending'])
         self.assertFalse(any(row.is_active for row in rows))
+        # Read off a price list, and nobody has held the box: the sheet files rows a human has not
+        # verified, which is the flag a lead's publish is for rather than a column a typist types.
+        self.assertFalse(any(row.is_verified for row in rows))
         self.assertEqual({row.submitted_by for row in rows}, {str(self.typist.pk)})
 
         edits = CatalogEdit.objects.filter(editor=str(self.typist.pk))
@@ -467,3 +470,44 @@ class VocabularyColumnTests(SheetCommandTests):
             'Sunco 5L,Sunco,Cooking Oil,food,,,,,,,,"Mwangalia > Gold"',
             'Bobs 1kg,Bobs,Sugar & Salt,food,,,,,,,Bajaj'), apply=True)
         self.assertEqual((Brand.objects.count(), FitmentTarget.objects.count()), before)
+
+    def test_a_sheet_files_claims_nobody_has_checked(self):
+        # The fits queue exists because a claim answers a customer the moment a shop stocks the row. A
+        # sheet that arrived with its pairs already marked confirmed would empty that queue of the two
+        # hundred claims it most needs a person to look at.
+        self.run_command(self.sheet(self.part(fits='TVS > King; TVS > Boxer > BM 150')), apply=True)
+        row = MasterProduct.objects.get(name='Brake Shoe')
+        self.assertEqual(row.fitments.count(), 2)
+        self.assertFalse(any(fit.is_verified for fit in row.fitments.all()))
+
+    def test_a_model_typed_in_the_sizes_column_is_sent_to_the_fits_column(self):
+        # "Boxer" is not a size — nothing is stocked in a Boxer the way a bucket is stocked in 30L — and
+        # the chip would sit on a merchant's picker promising variants that do not exist. The word is
+        # filed, so the sheet is not wrong about the part: it is one column to the left.
+        report, _ = self.run_command(self.sheet(self.part(sizes='Boxer')), apply=True)
+        self.assertIn('model word in sizes, move to fits', report)
+        self.assertIn('Boxer', report)
+        self.assertEqual(MasterProduct.objects.count(), 0)
+        self.assertEqual(FitmentTarget.objects.filter(name='Boxer').count(), 1)
+
+    def test_a_handset_name_in_the_sizes_column_is_refused_the_same_way(self):
+        filed_makers('Samsung')
+        self.typist.catalog_sections.add(self.electronics)
+        filed_fits(self.electronics, 'Samsung', 'Galaxy A15', kinds=('make', 'device'))
+        report, _ = self.run_command(self.sheet(
+            'Screen Guard 6.5,Samsung,Smartphones,electronics,,,,,,Galaxy A15,Blue'), apply=True)
+        self.assertIn('model word in sizes, move to fits', report)
+        self.assertEqual(MasterProduct.objects.count(), 0)
+
+    def test_an_engine_a_belt_section_and_a_position_still_file_as_sizes(self):
+        # The whole point of narrowing the rule to models and handsets. ``2L`` is a Toyota branch on a
+        # water pump and two litres on a jerrycan, ``D4D`` is an engine code, ``A-34`` is a belt section
+        # and ``Front``/``Left`` say where the part goes — none of them a thing the row is said to fit.
+        filed_fits(self.vehicles, 'Toyota', 'Hiace', '2L')
+        filed_fits(self.vehicles, 'Toyota', 'Hiace', 'D4D')
+        report, _ = self.run_command(self.sheet(
+            self.part(sizes='2L, D4D, A-34, Front, Left')), apply=True)
+        self.assertIn('filed 1 row(s)', report)
+        row = MasterProduct.objects.get(name='Brake Shoe')
+        self.assertEqual([option['value'] for option in row.size_options],
+                         ['2L', 'D4D', 'A-34', 'Front', 'Left'])

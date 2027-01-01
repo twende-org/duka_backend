@@ -1169,6 +1169,10 @@ def _brand_payload(brand) -> dict:
         'name': brand.name,
         'brand_type': brand.brand_type,
         'rows': getattr(brand, 'rows', 0),
+        # Who settled the kind, so a desk reading twenty-nine makers can tell a judged one from a
+        # backfilled default. Empty means nobody has decided yet — which is the list a lead works.
+        'typeSetBy': brand.type_set_by_email or brand.type_set_by,
+        'typeSetAt': brand.type_set_at,
     }
 
 
@@ -1228,6 +1232,55 @@ class CatalogBrandListView(APIView):
             )})
         brand = Brand.objects.create(name=name[:100], brand_type=kind)
         return Response(_brand_payload(brand), status=status.HTTP_201_CREATED)
+
+
+class CatalogBrandDetailView(APIView):
+    """``PATCH /api/v1/catalog/brands/<id>/`` — a lead settles what kind of maker this is.
+
+    ``brand_type`` and nothing else. The name is the one column this route will not touch: it is the
+    spelling every row's free-text ``brand`` still carries and every shop's picker repeats, so
+    renaming a maker is a merge with its own folded-key rules and cannot ride along with a tap on a
+    dropdown. Retiring a maker is the same story the other way.
+
+    Lead-only, because the answer is what a till then promises a customer: parts filed ``genuine`` are
+    sold as the maker's own, and a copy typed as genuine is the kind of claim a shop cannot walk back.
+    The kinds are the model's own choices — a desk may not invent a sixth — and the decision is stamped
+    on the maker with who gave it and when, since the audit table has no row to hang it on.
+    """
+
+    permission_classes = [IsAuthenticated, IsCatalogLead]
+
+    def patch(self, request, pk=None):
+        brand_id = resolve_legacy_pk(Brand, pk) if pk else None
+        brand = Brand.objects.filter(pk=brand_id).first() if brand_id else None
+        if brand is None:
+            raise DRFValidationError({'id': 'No maker with that id. Reload the list.'})
+        # A body that is not a set of columns (a bare list, a lone string) carries no kind to settle,
+        # so it answers as an empty one rather than reaching for a ``.get`` the shape has not got.
+        body = request.data if isinstance(request.data, dict) else {}
+        extra = sorted(key for key in body if key not in ('brand_type', 'brandType'))
+        if extra:
+            raise DRFValidationError({'brand_type': (
+                'This door settles the kind of maker only. '
+                + ', '.join(extra) + ' is filed where that column lives.'
+            )})
+        kind = str(first_param(body, 'brandType', 'brand_type') or '').strip().lower()
+        if kind not in dict(Brand.TYPE_CHOICES):
+            raise DRFValidationError({'brand_type': (
+                'Name what kind of maker this is: '
+                + ', '.join(text.lower() for _, text in Brand.TYPE_CHOICES) + '.'
+            )})
+        if kind == brand.brand_type:
+            # Saying it twice is not a second decision. The stamp is the moment the kind settled, and
+            # a desk that re-taps the same option would otherwise push yesterday's answer down the list.
+            return Response(_brand_payload(brand))
+        brand.brand_type = kind
+        brand.type_set_by = str(request.user.pk)
+        brand.type_set_by_email = request.user.email or request.user.username or ''
+        brand.type_set_at = timezone.now()
+        brand.save(update_fields=['brand_type', 'type_set_by', 'type_set_by_email',
+                                  'type_set_at', 'updated_at'])
+        return Response(_brand_payload(brand))
 
 
 def _fitment_kind(kind: str) -> str:

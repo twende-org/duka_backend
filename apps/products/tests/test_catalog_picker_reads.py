@@ -131,6 +131,85 @@ class MakerWriteTests(TestCase):
         self.assertIn('retired', str(response.data['name']))
 
 
+class MakerKindTests(TestCase):
+    """``PATCH /api/v1/catalog/brands/<id>/`` — a lead settles what kind of maker a spelling is.
+
+    A backfilled row inherits ``genuine``, which is a promise about a warranty the till has no way to
+    check, so the correction has to be a decision that says who made it. These tests pin the three ways
+    a door like this goes wrong: a typist reaching it, a kind outside the model's own list saving as a
+    sixth nobody can filter for, and the name riding along with a tap on a dropdown.
+    """
+
+    def setUp(self):
+        self.typist = curator('maker-kind-typist', 'vehicles')
+        self.lead = curator('maker-kind-lead', 'vehicles', lead=True)
+        self.bosch = Brand.objects.create(name='Bosch')
+
+    def patch(self, user, brand=None, **body):
+        row = brand or self.bosch
+        return client_for(user).patch(f'{BRANDS}{row.pk}/', body, format='json')
+
+    def test_the_list_says_what_kind_a_maker_is_and_who_said_so(self):
+        """``brand_type`` is the answer a picker shows; an undecided one has to look undecided."""
+        row = next(r for r in client_for(self.typist).get(BRANDS).data['results']
+                   if r['name'] == 'Bosch')
+        self.assertEqual(row['brand_type'], 'genuine')
+        self.assertEqual(row['typeSetBy'], '')
+        self.assertIsNone(row['typeSetAt'])
+
+    def test_a_lead_settles_the_kind_and_the_answer_travels_back(self):
+        response = self.patch(self.lead, brand_type='aftermarket')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['brand_type'], 'aftermarket')
+        self.assertEqual(Brand.objects.get(name='Bosch').brand_type, 'aftermarket')
+
+    def test_the_desk_camel_case_spelling_arrives_at_the_same_column(self):
+        """The write helpers send camelCase bodies everywhere else on this surface."""
+        self.assertEqual(self.patch(self.lead, brandType='copy').data['brand_type'], 'copy')
+
+    def test_a_typist_cannot_settle_the_kind(self):
+        """Reading the list is typing work; saying a box is the maker's own is a lead's claim."""
+        self.assertEqual(self.patch(self.typist, brand_type='aftermarket').status_code, 403)
+        self.assertEqual(Brand.objects.get(name='Bosch').brand_type, 'genuine')
+
+    def test_a_kind_the_table_has_no_name_for_is_refused(self):
+        """Not a sixth value stored quietly: a type no filter can name is a branch nobody opens."""
+        response = self.patch(self.lead, brand_type='oem')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('brand_type', response.data)
+        self.assertIn('unbranded', str(response.data['brand_type']))
+        self.assertEqual(Brand.objects.get(name='Bosch').brand_type, 'genuine')
+
+    def test_the_door_will_not_rename_a_maker(self):
+        """A name is the spelling every row still carries, so renaming is a merge with its own rules."""
+        response = self.patch(self.lead, brand_type='copy', name='Bosch GmbH')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('name', str(response.data['brand_type']))
+        self.assertEqual(Brand.objects.get(name='Bosch').name, 'Bosch')
+
+    def test_the_decision_is_stamped_with_who_gave_it(self):
+        """The audit table links every entry to a product row, so a vocabulary decision lives here."""
+        self.patch(self.lead, brand_type='aftermarket')
+        self.bosch.refresh_from_db()
+        self.assertEqual(self.bosch.type_set_by_email, self.lead.email)
+        self.assertIsNotNone(self.bosch.type_set_at)
+
+    def test_saying_the_same_kind_twice_is_not_a_second_decision(self):
+        """Otherwise re-tapping an option pushes yesterday's answer down the "who decided lately" list."""
+        self.patch(self.lead, brand_type='copy')
+        self.bosch.refresh_from_db()
+        settled = self.bosch.type_set_at
+        self.patch(self.lead, brand_type='copy')
+        self.bosch.refresh_from_db()
+        self.assertEqual(self.bosch.type_set_at, settled)
+
+    def test_a_maker_that_is_not_there_is_refused_rather_than_saved(self):
+        response = client_for(self.lead).patch(
+            f'{BRANDS}11111111-1111-1111-1111-111111111111/', {'brand_type': 'copy'}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('id', response.data)
+
+
 class FitmentReadTests(TestCase):
     """``GET /api/v1/catalog/fitment-targets/`` — the tree a "what fits X" picker walks."""
 

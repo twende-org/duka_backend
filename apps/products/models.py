@@ -265,6 +265,14 @@ class Brand(CoreModel):
     # only how the maker is spelled, and an aftermarket part filed as genuine is a promise the
     # till cannot keep, so the correction is a curator's tap on this page.
     brand_type = models.CharField(max_length=12, choices=TYPE_CHOICES, default='genuine')
+    # Who settled the kind, and when. A maker is vocabulary rather than a product row, and the audit
+    # table links every entry to a row — so the trail for this decision lives on the maker itself,
+    # the way a catalogue row carries who filed it and who published it. Stored as text for the same
+    # reason: the answer has to outlive the account that gave it, and a lead asking "who called this
+    # genuine?" months later still gets a name.
+    type_set_by = models.CharField(max_length=128, blank=True, default='')
+    type_set_by_email = models.CharField(max_length=255, blank=True, default='')
+    type_set_at = models.DateTimeField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
 
     class Meta:

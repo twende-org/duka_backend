@@ -10,7 +10,8 @@ from api.v1.views.products import (
     MasterProductSearchView, MasterProductFacetsView,
     CatalogMasterProductViewSet, CatalogSectionListView,
     CatalogCategoryListView, CatalogCategoryDetailView, CatalogEditListView,
-    CatalogBrandListView, CatalogFitmentTargetListView, CatalogVocabularyView,
+    CatalogBrandListView, CatalogBrandDetailView,
+    CatalogFitmentTargetListView, CatalogVocabularyView,
     CatalogAskListView, CatalogAskResolveView, CatalogMyAskView,
     CatalogFitmentClaimListView, CatalogFitmentClaimVerifyView,
     CatalogCreditListView, CatalogMyCreditView, CatalogCreditPayView,
@@ -246,6 +247,9 @@ urlpatterns = [
     # filing either is a lead's, because a maker or a fit entered here is the answer every shop's
     # picker will then repeat to a customer.
     path('catalog/brands/', CatalogBrandListView.as_view(), name='catalog-brands'),
+    # Settling whether a maker sells its own box or a copy of it is a lead's call and only that call:
+    # the name stays out of the door, because renaming a maker is a merge with its own rules.
+    path('catalog/brands/<str:pk>/', CatalogBrandDetailView.as_view(), name='catalog-brand-detail'),
     path('catalog/fitment-targets/', CatalogFitmentTargetListView.as_view(),
          name='catalog-fitment-targets'),
     # The spreadsheet needs both vocabularies entire, once, so the sheet's reference tabs and its

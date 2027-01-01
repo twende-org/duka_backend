@@ -9,6 +9,10 @@ filed into): 279 `MasterProduct` rows — 223 electronics, 51 vehicles, 4 food, 
 `MasterProduct.objects.count() = 279` — the same figures as before. The sweep was three throwaway
 scripts in `/tmp`, not commands in the repo.
 
+**Read "[What actually ran, and where](#what-actually-ran-and-where-2027-01-01)" before acting on any
+table below.** This document is the audit that preceded the run; the counts and the open questions
+changed once it was applied in dev and then in production.
+
 Two facts that shape every table below:
 
 1. **This database holds no fitment vocabulary at all.** 0 targets, so the column
@@ -56,6 +60,57 @@ python manage.py backfill_variants --apply       # refuses while an approved mod
 A value the mapping does not name is left exactly as filed. Where production differs from this
 database — the desk has been live, and a curator may have filed a branch or renamed one — the seed
 reports the branch it found and leaves it alone rather than overwriting it.
+
+---
+
+## What actually ran, and where (2027-01-01)
+
+**Dev — applied, in the order above.** `db.sqlite3`: 29 branches filed, **30 claims** written
+`is_verified=False`, 25 size spellings pruned out of `size_options`, an audit row per changed row, and
+`backfill_variants --apply` clean. A second `backfill_fitment --dry-run` after the write reported
+**0 moves**, which is the proof the pass is finished rather than merely run. Names and attributes were
+left alone; every barcode and every code claim is byte-identical to the pre-run backup.
+
+**Production — deployed and applied the same day.** CI run #70, commit `bb0d0e7`:
+migrations `0039_brands`, `0040_fitment`, `0041_masterproduct_warranty_months` and
+`0042_masterproductvariant` applied in the one-off container; `seed_electronics_catalog` now runs
+**dry-run in the pipeline** and reported `222 catalog entries: 0 to create, 222 already present`;
+all three api replicas answered the health loop. The lead then ran the seed, the backfill and the brand
+backfill by hand against a verified backup
+(`~/backups/duka-pre-fitment-2027-01-01.dump`, 338K, sha256 recorded in the release note). Final
+production state: **222 masters, all 222 linked to 29 brands, 29 fitment targets, 5 unverified claims,
+0 variant rows.**
+
+**The gap that matters.** Production holds only the 222 seeded electronics rows. The 51 vehicles rows
+and 4 food rows this audit is mostly about — every `Hiace`, `Canter`, `Boxer` and `2.5 D4D` in Tables 1
+to 4 — exist **only in the dev database**, so 30 of dev's moves had nothing to act on in production.
+Production's 5 claims are the handset words inside glass and case names, and nothing was pruned, because
+no production row carries a size chip. The tables above are therefore the dev record and the reading a
+curator needs when the vehicles sheet lands, not a production backlog.
+
+**How vehicle and food content enters production: the catalogue sheet, never the dev database.**
+`import_catalog` judges a line against the words the vertical holds and refuses what it cannot place, so
+the rows arrive reviewed, credited and auditable. Copying `db.sqlite3` or restoring a dev dump into
+production would carry dev's test stock, hand-typed shelves, typist credit rows and curator grants along
+with the catalogue, and because a row's identity is folded brand plus name, a copied row silently claims
+a barcode and a code that a production row already owns.
+
+### Next at the desk, in order
+
+1. **Verify the 5 claims.** They were filed unverified by the backfill with the column they came from in
+   `fit_note`. A tempered glass for four different handsets is a promise the till cannot keep — see
+   "Claims that read wrong" — so a curator measures the glass or turns the claim down.
+2. **Set the brand types.** All 29 filed makers default to `genuine`. The box says otherwise for the
+   Masuma, KingLine and Universal rows, and a part filed as genuine that is not is a warranty dispute.
+3. **Review `Universal` as a maker.** It sits on 14 rows. It is a claim about fitment, not a company, and
+   it is the one brand a shop filter will get wrong if it is left looking like the others.
+4. **Review the refusals the mapping recorded.** `iPhone 11-15` (a range), `Samsung A-Series` (one word,
+   roughly fifteen handsets) and `Tecno` / `Infinix` alone (a maker with no model) were deliberately left
+   as text. Filing them is a person's call, made with the glass in hand.
+
+`backfill_variants` has not been applied to production, and it does not need to be yet: the variant
+mirror fills itself from the option lists on the next full save of a row, so it starts to matter when
+someone files sizes, not before.
 
 ---
 
@@ -316,9 +371,18 @@ go into `fit_note` instead.
 | 1477766d | 1477766d-9158-41c1-aed4-90dff9648da7 | Universal Privacy Tempered Glass |
 | 79387deb | 79387deb-2248-4c30-9887-9fefa47c8c6c | Universal 3-in-1 Multi Charging Cable |
 
-## What would make this repeatable on production
+## What made this repeatable on production
 
-The sweep lives in `/tmp` and dies with this session. If the lead approves the table, the next step is a
-read-only management command — `python manage.py audit_fitment_backfill` — sitting beside
-`backfill_variants` and `audit_catalog_duplicates`, so the same judgement runs on production Postgres
-and re-runs after each sheet lands. That is a code change, so it waits for a go-ahead.
+The mapping, not the scripts, is what carries over. `apps/products/fitment_backfill.py` holds the approved
+tree, the moves, the refusals and the sizes that stay, and `seed_fitment_targets`, `backfill_fitment` and
+`backfill_variants` all read that one module, so the judgement recorded above is a command a curator can
+re-run rather than a note in a document. Both dry-run and `--apply` are behind an explicit flag, and
+`--dry-run` prints the same table the /tmp sweep did.
+
+Before the production run the dry-run was predicted from a copy of the production dump through the real
+matcher, which said 5 moves — and the run reported 5. That is the check to repeat when the vehicles sheet
+lands, because production's rows will be the ones the sheet filed, not the ones the seeder knows.
+
+`audit_fitment_backfill` as a standalone read-only command was not built; nothing needed it once the
+dry-run branches of the three commands existed. It is still worth having if the lead wants a sweep that
+reports near misses without the backfill module's move list being the filter.
